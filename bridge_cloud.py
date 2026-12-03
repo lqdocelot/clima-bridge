@@ -10,11 +10,12 @@ Cloud puro: gira da ovunque (es. GitHub Actions). Credenziali e config da variab
 DRY_RUN=true (default) -> non comanda nulla, stampa/avvisa soltanto.
 """
 import base64
+import csv
 import hashlib
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -91,6 +92,52 @@ FAN_QUIET = 0
 
 RES_TEMP, RES_HUM = "0.1.85", "0.2.85"
 AQARA_MAX_AGE = 2 * 3600   # s: lettura di un sensore più vecchia = sensore fermo (pila scarica, fuori portata)
+# ---- Registro delle temperature (4/12/2026, progetto del 31/05): una riga a ogni giro in data/log-AAAA-MM.csv
+# con stanze, esterno, stagione e stato dei climi letto all'inizio del giro. Niente presenza: il repo è pubblico.
+REGISTRO_DIR = "data"
+REGISTRO_STANZE = [("lumi.158d008afda8d2", "soggiorno"), ("lumi.158d0008974abd", "eva"),
+                   ("lumi.158d008afda91f", "camera"), ("lumi.158d0008ab1164", "bagno")]
+REGISTRO_CLIMI = [("AC000W002919142", "soggiorno"), ("AC000W002919128", "eva")]
+REGISTRO_COLONNE = (["ora_utc", "ora_it", "stagione", "target", "emergenza", "esterno", "esterno_media_oggi", "fonte_sensori"]
+                    + [f"{k}_{x}" for _, k in REGISTRO_STANZE for x in ("t", "h")]
+                    + [f"clima_{k}_{x}" for _, k in REGISTRO_CLIMI for x in ("modo", "setpoint", "ventola", "interna", "manuale")])
+STATO_CLIMI = {}   # dsn -> stato letto in control_room, per il registro
+
+
+def _num(v, cifre=1):
+    return "" if v is None else f"{float(v):.{cifre}f}"
+
+
+def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media, fonte, readings, stati, autostate):
+    """La riga del registro come dizionario colonna → testo (vuoto dove il dato manca)."""
+    r = {"ora_utc": adesso.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ora_it": adesso.strftime("%Y-%m-%d %H:%M"),
+         "stagione": stagione, "target": _num(target), "emergenza": emergenza, "esterno": _num(esterno),
+         "esterno_media_oggi": _num(esterno_media), "fonte_sensori": fonte}
+    for sid, k in REGISTRO_STANZE:
+        v = readings.get(sid) or {}
+        r[f"{k}_t"], r[f"{k}_h"] = _num(v.get("temp")), _num(v.get("hum"))
+    for dsn, k in REGISTRO_CLIMI:
+        st = stati.get(dsn)
+        if st:
+            r.update({f"clima_{k}_modo": st["modo"], f"clima_{k}_setpoint": _num(st["setpoint"]),
+                      f"clima_{k}_ventola": "" if st["ventola"] is None else str(st["ventola"]),
+                      f"clima_{k}_interna": _num(st["interna"]),
+                      f"clima_{k}_manuale": "1" if autostate.get(dsn, {}).get("manual") else "0"})
+    return r
+
+
+def scrivi_registro(adesso, riga, cartella=REGISTRO_DIR):
+    """Aggiunge la riga al file del mese; l'intestazione solo quando il file nasce."""
+    percorso = os.path.join(cartella, f"log-{adesso:%Y-%m}.csv")
+    os.makedirs(cartella, exist_ok=True)
+    nuovo = not os.path.exists(percorso)
+    with open(percorso, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if nuovo:
+            w.writerow(REGISTRO_COLONNE)
+        w.writerow([riga.get(c, "") for c in REGISTRO_COLONNE])
+
+
 # nomi leggibili dei sensori Aqara (per il bot Telegram)
 SENSOR_NAMES = {
     "lumi.158d008afda8d2": "🛋️ Soggiorno",
@@ -420,6 +467,9 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
     cur_mode = p["operation_mode"]["value"]
     cur_sp_raw = p["adjust_temperature"]["value"]
     cur_sp = cur_sp_raw / 10
+    _int = p.get("display_temperature", {}).get("value")
+    STATO_CLIMI[dsn] = {"modo": MODE.get(cur_mode, str(cur_mode)), "setpoint": cur_sp,
+                        "ventola": p.get("fan_speed", {}).get("value"), "interna": (_int - 5000) / 100 if _int else None}
     r = readings.get(room["sensor"])
     if r:
         temp = r["temp"]; hum = r.get("hum"); src = "Aqara"
@@ -660,7 +710,9 @@ def main():
             print(f"🆘 EMERGENZA ATTIVA: {emerg} (fino a {until}) — bypass dell'automatismo normale")
 
         # Sorgenti sensori in ordine: 1) Matter locale (Mac in casa) 2) cloud Aqara 3) sensore interno clima
+        STATO_CLIMI.clear()
         readings = matter_readings()
+        da_matter = bool(readings)
         aqara_skipped = True
         if readings:
             aqara_ok = True
@@ -738,6 +790,15 @@ def main():
 
         if not DRY_RUN:
             save_autostate(autostate)
+
+        # registro delle temperature: mai bloccare il giro per un errore qui
+        try:
+            scrivi_registro(now_it(), riga_registro(
+                now_it(), stagione=season, target=target, emergenza=emerg or "none", esterno=out, esterno_media=mean,
+                fonte="matter" if da_matter else ("aqara" if readings else "nessuno"),
+                readings=readings, stati=STATO_CLIMI, autostate=autostate))
+        except Exception as e:
+            print("registro err:", e)
 
         if emergency_reverted:
             until = datetime.fromtimestamp(float(em.get("until", 0)), TZ_ROME).strftime("%H:%M")
