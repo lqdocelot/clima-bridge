@@ -10,12 +10,16 @@ del 4/12/2026 (~/clima-bridge/DESIGN-DEUMIDIFICATORE-EVA.md):
 Accesso e lettura si iniettano (connetti, leggi), così i test non toccano il cloud.
 """
 import hashlib
+import threading
 from dataclasses import asdict, dataclass
 
 APP = "MSmartHome"
 TIPO = "0xa1"
 OBIETTIVO_MIN, OBIETTIVO_MAX = 35, 85
 TIMEOUT = 10
+# La libreria definisce ERROR_CODE_BUCKET_FULL = 38 (midea.py) ma non lo usa: il suo «tank_full» vale solo
+# con tank_level >= 100. Qui il valore è copiato, per non importare la libreria (pesante) già all'avvio del ponte.
+ERRORE_TANICA_PIENA = 38
 
 
 @dataclass
@@ -37,6 +41,28 @@ def device_id(email):
     return hashlib.md5(("clima-bridge:" + email).encode()).hexdigest()[:16]
 
 
+def con_scadenza(funzione, secondi):
+    """Esegue funzione() con un tetto di tempo complessivo. Se non finisce in tempo solleva TimeoutError
+    (il thread, daemon, viene chiuso all'uscita del processo: non trattiene il job). Se la funzione solleva,
+    rilancia la stessa eccezione; altrimenti restituisce il suo valore."""
+    esito = {}
+
+    def corpo():
+        try:
+            esito["valore"] = funzione()
+        except BaseException as e:   # va riportata al chiamante, anche se è un'uscita
+            esito["errore"] = e
+
+    t = threading.Thread(target=corpo, daemon=True)
+    t.start()
+    t.join(secondi)
+    if t.is_alive():
+        raise TimeoutError(f"nessuna risposta in {secondi} s")
+    if "errore" in esito:
+        raise esito["errore"]
+    return esito.get("valore")
+
+
 def stato_da(nome, s):
     def a(attr):
         try:
@@ -44,7 +70,7 @@ def stato_da(nome, s):
         except Exception:            # non tutti i modelli hanno tutto
             return None
     return Stato(nome=nome, acceso=bool(a("running")), umid=a("current_humidity"), obiettivo=a("target_humidity"),
-                 modo=a("mode"), ventola=a("fan_speed"), tanica=bool(a("tank_full")), notte=a("sleep_mode"))
+                 modo=a("mode"), ventola=a("fan_speed"), tanica=bool(a("tank_full")) or a("error_code") == ERRORE_TANICA_PIENA, notte=a("sleep_mode"))
 
 
 def adatta_libreria():
@@ -74,11 +100,28 @@ def adatta_libreria():
 
 def _connetti_vero(email, password):
     import logging
-    from midea_beautiful import connect_to_cloud
+    from midea_beautiful.cloud import MideaCloud
+    from midea_beautiful.exceptions import CloudAuthenticationError, CloudError
+    from midea_beautiful.midea import SUPPORTED_APPS
     adatta_libreria()
     logging.getLogger("midea_beautiful").setLevel(logging.CRITICAL)   # gli errori li riassume il ponte
-    cloud = connect_to_cloud(account=email, password=password, appname=APP, device_id=device_id(email))
-    cloud.max_retries, cloud.request_timeout = 2, 10      # un solo nuovo tentativo: il giro ha 4 minuti in tutto
+    # Come connect_to_cloud(appname=APP), ma senza fargli fare l'accesso: lì i limiti di tempo sono quelli
+    # predefiniti della libreria (3 tentativi da ~9 s per ciascuna delle 3 richieste di login) e il giro ha
+    # 4 minuti in tutto. Qui i limiti si impostano PRIMA di autenticare.
+    app = SUPPORTED_APPS[APP]
+    cloud = MideaCloud(appkey=app["appkey"], account=email, password=password, appid=app["appid"],
+                       hmac_key=app.get("hmackey"), iot_key=app.get("iotkey"), api_url=app["apiurl"],
+                       proxied=app.get("proxied"), sign_key=app["signkey"], pushtoken=None, device_id=device_id(email))
+    cloud.max_retries, cloud.request_timeout = 2, 10      # un solo nuovo tentativo
+    try:
+        cloud.authenticate()
+    except CloudError as e:
+        # Il server ha risposto con un codice d'errore. La libreria riconosce come rifiuto dell'accesso solo
+        # 3101/3102/3301, ma il cloud della nuova app usa anche altri codici (10004 «user route does not exist»,
+        # 65027 «troppi dispositivi»). Un errore di rete NON arriva qui (sono CloudRequestError/MideaNetworkError/
+        # RetryLaterError, che passano invariati). Meglio 6 ore di pausa per un errore passeggero che 96 accessi
+        # sbagliati al giorno e un account bloccato.
+        raise CloudAuthenticationError(e.error_code, e.message, email) from e
     return cloud
 
 
@@ -107,15 +150,26 @@ class Deumidificatore:
                 raise LookupError("nessun deumidificatore sull'account Midea")
         return self._app
 
+    @staticmethod
+    def _controlla(d):
+        """La libreria mette state.online = True solo quando ha processato una risposta. Altrimenti lo stato
+        resta ai valori iniziali (spento, obiettivo 50, modo 0): rimandarlo all'apparecchio lo spegnerebbe."""
+        from midea_beautiful.exceptions import ProtocolError
+        if not getattr(d.state, "online", False):
+            raise ProtocolError("stato del deumidificatore non letto (risposta del cloud non riconosciuta)")
+
     def stato(self):
         a = self._apparecchio()
-        return stato_da(a.get("name") or "Deumidificatore", self._leggi(self._cloud, a["id"]).state)
+        d = self._leggi(self._cloud, a["id"])
+        self._controlla(d)
+        return stato_da(a.get("name") or "Deumidificatore", d.state)
 
     def imposta(self, *, acceso=None, obiettivo=None):
         if obiettivo is not None and not OBIETTIVO_MIN <= int(obiettivo) <= OBIETTIVO_MAX:
             raise ValueError(f"obiettivo {obiettivo}% fuori da {OBIETTIVO_MIN}–{OBIETTIVO_MAX}%")
         a = self._apparecchio()
         d = self._leggi(self._cloud, a["id"])
+        self._controlla(d)
         if acceso is not None:
             d.state.running = bool(acceso)
         if obiettivo is not None:
