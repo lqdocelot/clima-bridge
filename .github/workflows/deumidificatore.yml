@@ -19,6 +19,11 @@ permissions:
   contents: read
   actions: write
 
+# Un comando alla volta: ciascuno rilegge e riscrive tutto lo stato, quindi due insieme si sovrascriverebbero.
+concurrency:
+  group: deumidificatore
+  cancel-in-progress: false
+
 jobs:
   comando:
     runs-on: ubuntu-latest
@@ -36,7 +41,7 @@ jobs:
           MIDEA_PASSWORD: ${{ secrets.MIDEA_PASSWORD }}
           AZIONE: ${{ inputs.azione }}
           VALORE: ${{ inputs.valore }}
-        run: python deumidificatore_cmd.py "$AZIONE" $VALORE
+        run: python deumidificatore_cmd.py "$AZIONE" "$VALORE"
       - name: Giro del ponte subito (sensors.json aggiornato in 1-2 minuti)
         env:
           GH_TOKEN: ${{ github.token }}

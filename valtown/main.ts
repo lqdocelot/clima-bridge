@@ -151,15 +151,18 @@ type Deum = {
 } | null;
 async function leggiDeum(): Promise<Deum> {
   try {
-    return (await (await fetch(SENSORS_URL + "?t=" + Date.now())).json())
+    return (await (await fetch(SENSORS_URL + "?t=" + Date.now(), {
+      signal: AbortSignal.timeout(3000),
+    })).json())
       .deumidificatore ?? null;
   } catch (_e) {
     return null;
   }
 }
-function ghDeum(azione: string, valore = "") {
-  if (!GH_PAT) return Promise.resolve();
-  return fetch(
+// true solo se GitHub ha accettato il comando (204); mai eccezioni.
+async function ghDeum(azione: string, valore = ""): Promise<boolean> {
+  if (!GH_PAT) return false;
+  const r = await fetch(
     `https://api.github.com/repos/${REPO}/actions/workflows/deumidificatore.yml/dispatches`,
     {
       method: "POST",
@@ -169,7 +172,9 @@ function ghDeum(azione: string, valore = "") {
       },
       body: JSON.stringify({ ref: "main", inputs: { azione, valore } }),
     },
-  );
+  ).catch(() => null);
+  console.log("deum", azione, valore, "dispatch", r?.status ?? "errore");
+  return r?.status === 204;
 }
 async function commandAll(token: string, mode: "off" | "safe") {
   for (const k of ["S", "C"]) {
@@ -427,23 +432,35 @@ export default async function (req: Request): Promise<Response> {
       await tg("answerCallbackQuery", { callback_query_id: cb.id });
       return new Response("ok");
     }
-    await (v === "acceso" || v === "spento"
+    const ok = await (v === "acceso" || v === "spento"
       ? ghDeum(v)
       : ghDeum("obiettivo", v));
     await tg("answerCallbackQuery", {
       callback_query_id: cb.id,
-      text: "💧 Comando inviato: 1-2 minuti",
+      text: ok
+        ? "💧 Comando inviato: 1-2 minuti"
+        : "⚠️ Comando non partito (GitHub)",
     });
+    if (!ok) {
+      await tg("sendMessage", {
+        chat_id: chat,
+        text: "⚠️ Deumidificatore: comando non partito (GitHub), riprova",
+      });
+    }
     return new Response("ok");
   }
 
   const token = await fgLogin();
   if (msg) {
-    const [st, es] = await Promise.all([readStates(token), emergencyStatus()]);
+    const [st, es, deum] = await Promise.all([
+      readStates(token),
+      emergencyStatus(),
+      leggiDeum(),
+    ]);
     await tg("sendMessage", {
       chat_id: chat,
       text: "🌡️ Telecomando clima casa" + (es ? "\n" + es : ""),
-      reply_markup: panel(st, await leggiDeum()),
+      reply_markup: panel(st, deum),
     });
     return new Response("ok");
   }
