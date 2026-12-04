@@ -1,3 +1,4 @@
 requests
 tzdata
 cryptography
+midea-beautiful-air==0.10.7
