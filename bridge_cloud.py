@@ -57,6 +57,11 @@ TARGET_WINTER = float(os.environ.get("TARGET_WINTER", "24"))   # d'inverno: cald
 HEAT_BELOW = float(os.environ.get("HEAT_BELOW", "14"))
 COOL_ABOVE = float(os.environ.get("COOL_ABOVE", "18"))
 HEAT_SP_MIN, HEAT_SP_MAX = 17.0, 25.0
+# Regia d'inverno della cameretta (4/12/2026): termostato col sensore della stanza, a qualunque ora.
+# Caldo sotto il minimo, spento sopra il massimo; in mezzo resta com'è (isteresi). I termosifoni sono
+# centralizzati (6-21 circa) e non si comandano: il clima copre la notte e la mattina.
+EVA_MIN, EVA_MAX = (float(x) for x in os.environ.get("TERMOSTATO_EVA", "19.5-20.5").split("-"))
+TERMOSTATO_SP = 22.0
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
@@ -171,7 +176,7 @@ SENSOR_NAMES = {
 ROOMS = [
     {"name": "SOGGIORNO", "dsn": "AC000W002919142", "sensor": "lumi.158d008afda8d2"},
     {"name": "CAMERA",    "dsn": "AC000W002919128", "sensor": "lumi.158d0008974abd",
-     "always_off": True, "dry_window": (11, 21)},
+     "always_off": True, "dry_window": (11, 21), "termostato": True},
 ]
 
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -594,7 +599,12 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
     oggi = adesso.date().isoformat()
     if (MORNING_OFF is not None and MORNING_OFF <= ora < MORNING_OFF + MORNING_OFF_SPAN
             and fatti.get(dsn) != oggi):
-        if cur_mode == HEAT:
+        if (cur_mode == HEAT and st.get("manual") is False and st.get("mode") == cur_mode
+                and st.get("sp") == cur_sp_raw):
+            # in automatico (stato uguale a quello che il ponte ha impostato): decide la regia (4/12)
+            print("   🌅 8:30: stanza in automatico, la lascio alla regia")
+            fatti[dsn] = oggi
+        elif cur_mode == HEAT:
             codice = 200 if DRY_RUN else fg_set(H, p["operation_mode"]["key"], OFF)
             if not 200 <= codice < 300:
                 raise RuntimeError(f"spegnimento del mattino rifiutato ({codice})")   # riprova al giro dopo
@@ -669,6 +679,42 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
     # 5) COMFORT dolce verso target + umidità (dry quando l'umidità è disponibile)
     error = temp - target
     if heat:
+        if room.get("termostato"):
+            # REGIA D'INVERNO DELLA CAMERETTA: niente avvisi Telegram (sarebbero 2-4 a notte),
+            # solo log e registro. Il manuale e l'emergenza sono già stati gestiti sopra.
+            sp_raw = int(TERMOSTATO_SP * 10)
+            if temp < EVA_MIN and cur_mode != HEAT:
+                print(f"   termostato: stanza {temp:.1f}° < {EVA_MIN:g} → caldo {TERMOSTATO_SP:g}°")
+                if not DRY_RUN:
+                    fg_set(H, p["operation_mode"]["key"], HEAT)
+                    fg_set(H, p["fan_speed"]["key"], FAN_QUIET)
+                    fg_set(H, p["adjust_temperature"]["key"], sp_raw)
+                    if "af_vertical_swing" in p:
+                        fg_set(H, p["af_vertical_swing"]["key"], 0)
+                    if "af_vertical_direction" in p:
+                        fg_set(H, p["af_vertical_direction"]["key"], 1)
+                remember(HEAT, sp_raw)
+                return False
+            if temp > EVA_MAX and cur_mode != OFF:
+                print(f"   termostato: stanza {temp:.1f}° > {EVA_MAX:g} → spengo")
+                if not DRY_RUN:
+                    fg_set(H, p["operation_mode"]["key"], OFF)
+                remember(OFF, cur_sp_raw)
+                return False
+            # in fascia: resta acceso o spento com'è, ma solo in caldo a 22 o spento
+            if cur_mode not in (HEAT, OFF):
+                print(f"   termostato: in fascia con {MODE.get(cur_mode)} → spengo")
+                if not DRY_RUN:
+                    fg_set(H, p["operation_mode"]["key"], OFF)
+                remember(OFF, cur_sp_raw)
+                return False
+            if cur_mode == HEAT and cur_sp_raw != sp_raw:
+                print(f"   termostato: setpoint {cur_sp_raw / 10:.1f} → {TERMOSTATO_SP:g}")
+                if not DRY_RUN:
+                    fg_set(H, p["adjust_temperature"]["key"], sp_raw)
+            print(f"   termostato: stanza {temp:.1f}° (fascia {EVA_MIN:g}–{EVA_MAX:g}), clima {MODE.get(cur_mode)}")
+            remember(cur_mode, sp_raw if cur_mode == HEAT else cur_sp_raw)
+            return False
         # INVERNO (7/11, richiesta di Alessandro): caldo FISSO a TARGET_WINTER sul clima, che regola
         # col suo sensore; il ponte non insegue la stanza. Ventola minima e alette tutte in alto si
         # mettono solo all'accensione: un ritocco a mano di ventola/alette resta (non è override).
