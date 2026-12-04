@@ -142,6 +142,35 @@ function ghComfort(dsn = "") {
     },
   );
 }
+// 💧 Deumidificatore della cameretta: stato da sensors.json (lo scrive il ponte), comandi via workflow.
+type Deum = {
+  acceso: boolean;
+  umid: number | null;
+  obiettivo: number | null;
+  tanica: boolean;
+} | null;
+async function leggiDeum(): Promise<Deum> {
+  try {
+    return (await (await fetch(SENSORS_URL + "?t=" + Date.now())).json())
+      .deumidificatore ?? null;
+  } catch (_e) {
+    return null;
+  }
+}
+function ghDeum(azione: string, valore = "") {
+  if (!GH_PAT) return Promise.resolve();
+  return fetch(
+    `https://api.github.com/repos/${REPO}/actions/workflows/deumidificatore.yml/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + GH_PAT,
+        Accept: "application/vnd.github+json",
+      },
+      body: JSON.stringify({ ref: "main", inputs: { azione, valore } }),
+    },
+  );
+}
 async function commandAll(token: string, mode: "off" | "safe") {
   for (const k of ["S", "C"]) {
     const p = await fgProps(token, ROOMS[k].dsn);
@@ -272,6 +301,7 @@ function panel(
       vdir: number;
     }
   >,
+  deum: Deum = null,
 ) {
   const rows: unknown[] = [];
   for (const k of ["S", "C"]) {
@@ -309,6 +339,23 @@ function panel(
       text: "⬆️ Su",
       callback_data: `${k}:vu`,
     }, { text: "⬇️ Giù", callback_data: `${k}:vd` }]);
+  }
+  if (deum) {
+    rows.push([{
+      text: `💧 Deumid.: ${deum.acceso ? "acceso" : "spento"} · ${
+        deum.umid ?? "?"
+      }% → ${deum.obiettivo ?? "?"}%${deum.tanica ? " · TANICA PIENA" : ""}`,
+      callback_data: "R",
+    }]);
+    rows.push([
+      {
+        text: deum.acceso ? "⏻ Spegni" : "⏻ Accendi",
+        callback_data: deum.acceso ? "M:spento" : "M:acceso",
+      },
+      { text: "50%", callback_data: "M:50" },
+      { text: "55%", callback_data: "M:55" },
+      { text: "60%", callback_data: "M:60" },
+    ]);
   }
   rows.push([{ text: "🏋️ Dieta", callback_data: "D" }]);
   rows.push([{ text: "🌡️ Temperature casa", callback_data: "T" }]);
@@ -372,13 +419,31 @@ export default async function (req: Request): Promise<Response> {
     return new Response("ok");
   }
 
+  // Deumidificatore: come la Dieta, PRIMA del login FGLair (funziona anche col cloud dei climi giù).
+  // Sta dopo il controllo della chat autorizzata (ALLOWED), come gli altri gestori.
+  if (cb && typeof cb.data === "string" && cb.data.startsWith("M:")) {
+    const v = cb.data.slice(2);
+    if (v !== "acceso" && v !== "spento" && !/^\d{2}$/.test(v)) {
+      await tg("answerCallbackQuery", { callback_query_id: cb.id });
+      return new Response("ok");
+    }
+    await (v === "acceso" || v === "spento"
+      ? ghDeum(v)
+      : ghDeum("obiettivo", v));
+    await tg("answerCallbackQuery", {
+      callback_query_id: cb.id,
+      text: "💧 Comando inviato: 1-2 minuti",
+    });
+    return new Response("ok");
+  }
+
   const token = await fgLogin();
   if (msg) {
     const [st, es] = await Promise.all([readStates(token), emergencyStatus()]);
     await tg("sendMessage", {
       chat_id: chat,
       text: "🌡️ Telecomando clima casa" + (es ? "\n" + es : ""),
-      reply_markup: panel(st),
+      reply_markup: panel(st, await leggiDeum()),
     });
     return new Response("ok");
   }
@@ -440,7 +505,9 @@ export default async function (req: Request): Promise<Response> {
       await tg("sendMessage", {
         chat_id: chat,
         text: `▶️ ${ROOMS[k].name}: torna in automatico tra 1-2 minuti.` +
-          "\nD'inverno: caldo a 24°, ventola minima, alette in alto.",
+          (k === "C"
+            ? "\nD'inverno: termostato 19,5–20,5° col clima (caldo a 22)."
+            : "\nD'inverno: caldo a 24°, ventola minima, alette in alto."),
       });
     } else {
       const [k, act] = data.split(":");
@@ -501,7 +568,7 @@ export default async function (req: Request): Promise<Response> {
     await tg("editMessageReplyMarkup", {
       chat_id: chat,
       message_id: cb.message.message_id,
-      reply_markup: panel(st),
+      reply_markup: panel(st, await leggiDeum()),
     });
     return new Response("ok");
   }
