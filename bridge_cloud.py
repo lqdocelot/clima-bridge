@@ -632,9 +632,11 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
     oggi = adesso.date().isoformat()
     if (MORNING_OFF is not None and MORNING_OFF <= ora < MORNING_OFF + MORNING_OFF_SPAN
             and fatti.get(dsn) != oggi):
-        if (cur_mode == HEAT and st.get("manual") is False and st.get("mode") == cur_mode
-                and st.get("sp") == cur_sp_raw):
-            # in automatico (stato uguale a quello che il ponte ha impostato): decide la regia (4/12)
+        if cur_mode == HEAT and ((st.get("manual") is False and st.get("mode") == cur_mode
+                                  and st.get("sp") == cur_sp_raw)
+                                 or (heat and room.get("termostato") and not st)):
+            # in automatico (stato uguale a quello che il ponte ha impostato): decide la regia (4/12).
+            # Anche la cameretta d'inverno senza memoria: il termostato la azzera quando il cloud rifiuta un comando.
             print("   🌅 8:30: stanza in automatico, la lascio alla regia")
             fatti[dsn] = oggi
         elif cur_mode == HEAT:
@@ -720,8 +722,15 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
             prova = "[PROVA] " if DRY_RUN else ""
 
             def fg(chiave, valore):
-                """Comando al clima: codice HTTP (200 in prova, senza chiamare il cloud)."""
-                return 200 if DRY_RUN else fg_set(H, p[chiave]["key"], valore)
+                """Comando al clima: codice HTTP (200 in prova, senza chiamare il cloud). Un'eccezione a metà
+                sequenza azzera la memoria come un rifiuto, così il giro dopo non vede un «comando a mano»."""
+                if DRY_RUN:
+                    return 200
+                try:
+                    return fg_set(H, p[chiave]["key"], valore)
+                except Exception:
+                    autostate.pop(dsn, None)
+                    raise
 
             def rifiutato(codice, cosa):
                 """True se il cloud ha rifiutato il comando (stesso criterio dell'8:30). Allora si azzera la memoria
