@@ -59,6 +59,8 @@ jobs:
           AQARA_PASSWORD: ${{ secrets.AQARA_PASSWORD }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MIDEA_EMAIL: ${{ secrets.MIDEA_EMAIL }}           # deumidificatore della cameretta (app SmartHome)
+          MIDEA_PASSWORD: ${{ secrets.MIDEA_PASSWORD }}
         run: python bridge_cloud.py
       - name: Salva stato (autostate.json) se cambiato
         run: |

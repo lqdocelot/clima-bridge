@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
+import deumidificatore
 
 TZ_ROME = ZoneInfo("Europe/Rome")  # ora locale italiana, esplicita (il runner GitHub è UTC)
 
@@ -100,7 +101,8 @@ REGISTRO_STANZE = [("lumi.158d008afda8d2", "soggiorno"), ("lumi.158d0008974abd",
 REGISTRO_CLIMI = [("AC000W002919142", "soggiorno"), ("AC000W002919128", "eva")]
 REGISTRO_COLONNE = (["ora_utc", "ora_it", "stagione", "target", "emergenza", "esterno", "esterno_media_oggi", "fonte_sensori"]
                     + [f"{k}_{x}" for _, k in REGISTRO_STANZE for x in ("t", "h")]
-                    + [f"clima_{k}_{x}" for _, k in REGISTRO_CLIMI for x in ("modo", "setpoint", "ventola", "interna", "manuale")])
+                    + [f"clima_{k}_{x}" for _, k in REGISTRO_CLIMI for x in ("modo", "setpoint", "ventola", "interna", "manuale")]
+                    + ["deum_acceso", "deum_umid", "deum_obiettivo", "deum_modo", "deum_ventola", "deum_tanica", "deum_notte"])
 STATO_CLIMI = {}   # dsn -> stato letto in control_room, per il registro
 
 
@@ -108,7 +110,7 @@ def _num(v, cifre=1):
     return "" if v is None else f"{float(v):.{cifre}f}"
 
 
-def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media, fonte, readings, stati, autostate):
+def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media, fonte, readings, stati, autostate, deum=None):
     """La riga del registro come dizionario colonna → testo (vuoto dove il dato manca)."""
     r = {"ora_utc": adesso.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ora_it": adesso.strftime("%Y-%m-%d %H:%M"),
          "stagione": stagione, "target": _num(target), "emergenza": emergenza, "esterno": _num(esterno),
@@ -123,13 +125,31 @@ def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media
                       f"clima_{k}_ventola": "" if st["ventola"] is None else str(st["ventola"]),
                       f"clima_{k}_interna": _num(st["interna"]),
                       f"clima_{k}_manuale": "1" if autostate.get(dsn, {}).get("manual") else "0"})
+    if deum is not None:
+        r.update({"deum_acceso": "1" if deum.acceso else "0", "deum_umid": "" if deum.umid is None else str(deum.umid),
+                  "deum_obiettivo": "" if deum.obiettivo is None else str(deum.obiettivo),
+                  "deum_modo": "" if deum.modo is None else str(deum.modo),
+                  "deum_ventola": "" if deum.ventola is None else str(deum.ventola),
+                  "deum_tanica": "1" if deum.tanica else "0",
+                  "deum_notte": "" if deum.notte is None else ("1" if deum.notte else "0")})
     return r
 
 
 def scrivi_registro(adesso, riga, cartella=REGISTRO_DIR):
-    """Aggiunge la riga al file del mese; l'intestazione solo quando il file nasce."""
+    """Aggiunge la riga al file del mese; l'intestazione solo quando il file nasce. Se il file ha
+    un'intestazione vecchia (colonne aggiunte dopo), lo riscrive con quella nuova: le righe vecchie
+    restano, con le colonne nuove vuote."""
     percorso = os.path.join(cartella, f"log-{adesso:%Y-%m}.csv")
     os.makedirs(cartella, exist_ok=True)
+    if os.path.exists(percorso):
+        with open(percorso, newline="", encoding="utf-8") as f:
+            righe = list(csv.reader(f))
+        if righe and righe[0] != REGISTRO_COLONNE:
+            vecchie = [dict(zip(righe[0], r)) for r in righe[1:]]
+            with open(percorso, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(REGISTRO_COLONNE)
+                w.writerows([[v.get(c, "") for c in REGISTRO_COLONNE] for v in vecchie])
     nuovo = not os.path.exists(percorso)
     with open(percorso, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -156,6 +176,46 @@ ROOMS = [
 
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Deumidificatore Midea della cameretta (4/12/2026): credenziali dell'app SmartHome nei segreti GitHub.
+# Senza credenziali il ponte non lo legge (nessun errore, nessun avviso).
+MIDEA_EMAIL = os.environ.get("MIDEA_EMAIL", "")
+MIDEA_PASSWORD = os.environ.get("MIDEA_PASSWORD", "")
+
+
+def leggi_deumidificatore(autostate):
+    """Stato del deumidificatore (deumidificatore.Stato) o None. Avvisi Telegram una volta sola:
+    cloud che non risponde e che torna, tanica piena, password rifiutata. Dopo un rifiuto della password
+    si riprova solo ogni 6 ore: 96 accessi sbagliati al giorno farebbero bloccare l'account.
+    Un errore qui non ferma mai il giro."""
+    if not (MIDEA_EMAIL and MIDEA_PASSWORD):
+        return None
+    ko = autostate.get("_deum_accesso_ko")
+    if ko and time.time() - float(ko) < 6 * 3600:
+        return None
+    try:
+        st = deumidificatore.Deumidificatore(MIDEA_EMAIL, MIDEA_PASSWORD).stato()
+    except Exception as e:
+        print(f"⚠️ deumidificatore non letto: {type(e).__name__}: {e}")
+        if type(e).__name__ == "CloudAuthenticationError":
+            if not ko:
+                notify("⚠️ Deumidificatore: Midea rifiuta email o password (segreti MIDEA_*). Riprovo ogni 6 ore.")
+            autostate["_deum_accesso_ko"] = time.time()
+            return None
+        n = int(autostate.get("_deum_errori", 0)) + 1
+        autostate["_deum_errori"] = n
+        if n == 2:   # solo dopo due giri falliti di fila: un intoppo passeggero non merita un messaggio
+            notify("⚠️ Deumidificatore: il cloud Midea non risponde. Il resto del ponte continua.")
+        return None
+    autostate.pop("_deum_accesso_ko", None)
+    if int(autostate.get("_deum_errori", 0)) >= 2:
+        notify("✅ Deumidificatore di nuovo raggiungibile.")
+    autostate["_deum_errori"] = 0
+    if st.tanica and not autostate.get("_deum_tanica"):
+        notify("💧 Deumidificatore della cameretta: la tanica è piena, va svuotata.")
+    autostate["_deum_tanica"] = bool(st.tanica)
+    print(f"Deumidificatore: {'acceso' if st.acceso else 'spento'}, umidità {st.umid}%, obiettivo {st.obiettivo}%, "
+          f"modo {st.modo}, ventola {st.ventola}{', TANICA PIENA' if st.tanica else ''}")
+    return st
 PRESENCE_URL = os.environ.get("PRESENCE_URL", "")
 # Interruttore presenza: se 'false' il ponte ignora presence.json e assume sempre "casa"
 # (nessuno spegnimento per 'tutti fuori'). Disattivata finché non c'è un aggiornatore
@@ -788,6 +848,16 @@ def main():
                 print(f"   ⚠️ [{room['name']}] errore stanza: {e}")
                 room_errors.append(f"{room['name']}: {e}")
 
+        deum = leggi_deumidificatore(autostate)
+        try:   # sensors.json è già scritto (prima del login FGLair): aggiungo lo stato del deumidificatore
+            with open("sensors.json") as f:
+                pub = json.load(f)
+            pub["deumidificatore"] = deum.per_json() if deum else None
+            with open("sensors.json", "w") as f:
+                json.dump(pub, f)
+        except Exception as e:
+            print("sensors.json (deumidificatore) err:", e)
+
         if not DRY_RUN:
             save_autostate(autostate)
 
@@ -796,7 +866,7 @@ def main():
             scrivi_registro(now_it(), riga_registro(
                 now_it(), stagione=season, target=target, emergenza=emerg or "none", esterno=out, esterno_media=mean,
                 fonte="matter" if da_matter else ("aqara" if readings else "nessuno"),
-                readings=readings, stati=STATO_CLIMI, autostate=autostate))
+                readings=readings, stati=STATO_CLIMI, autostate=autostate, deum=deum))
         except Exception as e:
             print("registro err:", e)
 
