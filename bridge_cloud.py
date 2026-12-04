@@ -14,6 +14,7 @@ import csv
 import hashlib
 import json
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -60,7 +61,20 @@ HEAT_SP_MIN, HEAT_SP_MAX = 17.0, 25.0
 # Regia d'inverno della cameretta (4/12/2026): termostato col sensore della stanza, a qualunque ora.
 # Caldo sotto il minimo, spento sopra il massimo; in mezzo resta com'è (isteresi). I termosifoni sono
 # centralizzati (6-21 circa) e non si comandano: il clima copre la notte e la mattina.
-EVA_MIN, EVA_MAX = (float(x) for x in os.environ.get("TERMOSTATO_EVA", "19.5-20.5").split("-"))
+def parse_termostato_eva(valore, predefinito=(19.5, 20.5)):
+    """«min-max» (es. «19.5-20.5», anche con la virgola) → (min, max). Un valore malformato o con minimo >= massimo
+    non deve mai far fallire l'import del ponte: avviso e valori predefiniti."""
+    try:
+        minimo, massimo = (float(x.replace(",", ".")) for x in str(valore).split("-"))
+        if minimo >= massimo:
+            raise ValueError("minimo >= massimo")
+        return minimo, massimo
+    except ValueError as e:
+        print(f"⚠️ TERMOSTATO_EVA={valore!r} non valido ({e}): uso {predefinito[0]:g}-{predefinito[1]:g}")
+        return predefinito
+
+
+EVA_MIN, EVA_MAX = parse_termostato_eva(os.environ.get("TERMOSTATO_EVA") or "19.5-20.5")
 TERMOSTATO_SP = 22.0
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
@@ -143,19 +157,33 @@ def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media
 def scrivi_registro(adesso, riga, cartella=REGISTRO_DIR):
     """Aggiunge la riga al file del mese; l'intestazione solo quando il file nasce. Se il file ha
     un'intestazione vecchia (colonne aggiunte dopo), lo riscrive con quella nuova: le righe vecchie
-    restano, con le colonne nuove vuote."""
+    restano, con le colonne nuove vuote. La migrazione avviene solo se le colonne vecchie sono tutte tra
+    quelle nuove; un file con un'intestazione estranea (altro separatore, altro formato) non si tocca:
+    il registro non è essenziale, un file altrui sì."""
     percorso = os.path.join(cartella, f"log-{adesso:%Y-%m}.csv")
     os.makedirs(cartella, exist_ok=True)
+    nuovo = True
     if os.path.exists(percorso):
         with open(percorso, newline="", encoding="utf-8") as f:
             righe = list(csv.reader(f))
+        nuovo = not righe   # file vuoto: ci vuole l'intestazione
         if righe and righe[0] != REGISTRO_COLONNE:
+            if not set(righe[0]) <= set(REGISTRO_COLONNE):
+                print(f"⚠️ registro: {percorso} ha un'intestazione che non riconosco ({righe[0][:3]}…), non lo tocco")
+                return
             vecchie = [dict(zip(righe[0], r)) for r in righe[1:]]
-            with open(percorso, "w", newline="", encoding="utf-8") as f:
-                w = csv.writer(f)
-                w.writerow(REGISTRO_COLONNE)
-                w.writerows([[v.get(c, "") for c in REGISTRO_COLONNE] for v in vecchie])
-    nuovo = not os.path.exists(percorso)
+            fd, tmp = tempfile.mkstemp(dir=cartella, prefix=".log-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(REGISTRO_COLONNE)
+                    w.writerows([[v.get(c, "") for c in REGISTRO_COLONNE] for v in vecchie])
+                os.chmod(tmp, os.stat(percorso).st_mode & 0o777)   # mkstemp crea 0600
+                os.replace(tmp, percorso)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
     with open(percorso, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if nuovo:
@@ -185,6 +213,9 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Senza credenziali il ponte non lo legge (nessun errore, nessun avviso).
 MIDEA_EMAIL = os.environ.get("MIDEA_EMAIL", "")
 MIDEA_PASSWORD = os.environ.get("MIDEA_PASSWORD", "")
+# Tetto di tempo (secondi) per l'intera lettura del deumidificatore (accesso + elenco + stato): il job dura 4 minuti
+# e il resto del giro (climi, registro, commit) non deve aspettare un cloud lento. Scaduto = «non risponde».
+DEUM_SCADENZA = 60
 
 
 def leggi_deumidificatore(autostate):
@@ -198,12 +229,14 @@ def leggi_deumidificatore(autostate):
     if ko and time.time() - float(ko) < 6 * 3600:
         return None
     try:
-        st = deumidificatore.Deumidificatore(MIDEA_EMAIL, MIDEA_PASSWORD).stato()
+        st = deumidificatore.con_scadenza(
+            lambda: deumidificatore.Deumidificatore(MIDEA_EMAIL, MIDEA_PASSWORD).stato(), DEUM_SCADENZA)
     except Exception as e:
         print(f"⚠️ deumidificatore non letto: {type(e).__name__}: {e}")
         if type(e).__name__ == "CloudAuthenticationError":
             if not ko:
-                notify("⚠️ Deumidificatore: Midea rifiuta email o password (segreti MIDEA_*). Riprovo ogni 6 ore.")
+                notify(f"⚠️ Deumidificatore: Midea rifiuta l'accesso ({e}). "
+                       "Controlla email e password nei segreti MIDEA_*; riprovo ogni 6 ore.")
             autostate["_deum_accesso_ko"] = time.time()
             return None
         n = int(autostate.get("_deum_errori", 0)) + 1
@@ -680,38 +713,82 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
     error = temp - target
     if heat:
         if room.get("termostato"):
-            # REGIA D'INVERNO DELLA CAMERETTA: niente avvisi Telegram (sarebbero 2-4 a notte),
-            # solo log e registro. Il manuale e l'emergenza sono già stati gestiti sopra.
+            # REGIA D'INVERNO DELLA CAMERETTA: niente avvisi Telegram per le accensioni (sarebbero 2-4 a notte),
+            # solo log e registro; gli unici avvisi sono i due del sensore (manca / è tornato). Il manuale e
+            # l'emergenza sono già stati gestiti sopra.
             sp_raw = int(TERMOSTATO_SP * 10)
+            prova = "[PROVA] " if DRY_RUN else ""
+
+            def fg(chiave, valore):
+                """Comando al clima: codice HTTP (200 in prova, senza chiamare il cloud)."""
+                return 200 if DRY_RUN else fg_set(H, p[chiave]["key"], valore)
+
+            def rifiutato(codice, cosa):
+                """True se il cloud ha rifiutato il comando (stesso criterio dell'8:30). Allora si azzera la memoria
+                della stanza come fa ▶️ Auto (comfort_reset): il giro dopo rivaluta da zero, senza scambiare lo stato
+                a metà per un comando a mano."""
+                if 200 <= codice < 300:
+                    return False
+                print(f"   ⚠️ termostato: {cosa} rifiutato dal cloud ({codice}): azzero la memoria della stanza, riprovo al giro dopo")
+                autostate.pop(dsn, None)
+                return True
+
+            def accendi_caldo():
+                """Caldo a 22 con ventola minima e alette in alto. False se modo o setpoint sono stati rifiutati."""
+                if rifiutato(fg("operation_mode", HEAT), "accensione del caldo"):
+                    return False
+                fg("fan_speed", FAN_QUIET)
+                if rifiutato(fg("adjust_temperature", sp_raw), "setpoint"):
+                    return False
+                if "af_vertical_swing" in p:
+                    fg("af_vertical_swing", 0)
+                if "af_vertical_direction" in p:
+                    fg("af_vertical_direction", 1)
+                return True
+
+            if src == "clima":
+                # Senza il sensore della stanza la temperatura viene dal display del clima, che nei dati di produzione
+                # è congelato (20,0 in 50 letture su 55 mentre la stanza andava da 17,9 a 19,7): il termostato non
+                # può usarla. Si lascia il caldo fisso a 22 e decide il termostato del clima, finché il sensore non torna.
+                if not autostate.get("_eva_senza_sensore"):
+                    autostate["_eva_senza_sensore"] = True
+                    notify(f"{prova}🧸 Cameretta: il sensore della stanza non risponde. Il clima tiene il caldo a "
+                           f"{TERMOSTATO_SP:g}° col suo termostato finché il sensore non torna.")
+                print(f"   termostato: senza sensore della stanza → caldo fisso a {TERMOSTATO_SP:g}°")
+                if cur_mode != HEAT:
+                    if not accendi_caldo():
+                        return False
+                elif cur_sp_raw != sp_raw:
+                    if rifiutato(fg("adjust_temperature", sp_raw), "setpoint"):
+                        return False
+                remember(HEAT, sp_raw)
+                return False
+            if autostate.pop("_eva_senza_sensore", None):
+                notify(f"{prova}✅ Cameretta: sensore di nuovo attivo, riprende il termostato "
+                       f"{f'{EVA_MIN:g}'.replace('.', ',')}–{f'{EVA_MAX:g}'.replace('.', ',')}°.")
             if temp < EVA_MIN and cur_mode != HEAT:
                 print(f"   termostato: stanza {temp:.1f}° < {EVA_MIN:g} → caldo {TERMOSTATO_SP:g}°")
-                if not DRY_RUN:
-                    fg_set(H, p["operation_mode"]["key"], HEAT)
-                    fg_set(H, p["fan_speed"]["key"], FAN_QUIET)
-                    fg_set(H, p["adjust_temperature"]["key"], sp_raw)
-                    if "af_vertical_swing" in p:
-                        fg_set(H, p["af_vertical_swing"]["key"], 0)
-                    if "af_vertical_direction" in p:
-                        fg_set(H, p["af_vertical_direction"]["key"], 1)
+                if not accendi_caldo():
+                    return False
                 remember(HEAT, sp_raw)
                 return False
             if temp > EVA_MAX and cur_mode != OFF:
                 print(f"   termostato: stanza {temp:.1f}° > {EVA_MAX:g} → spengo")
-                if not DRY_RUN:
-                    fg_set(H, p["operation_mode"]["key"], OFF)
+                if rifiutato(fg("operation_mode", OFF), "spegnimento"):
+                    return False
                 remember(OFF, cur_sp_raw)
                 return False
             # in fascia: resta acceso o spento com'è, ma solo in caldo a 22 o spento
             if cur_mode not in (HEAT, OFF):
                 print(f"   termostato: in fascia con {MODE.get(cur_mode)} → spengo")
-                if not DRY_RUN:
-                    fg_set(H, p["operation_mode"]["key"], OFF)
+                if rifiutato(fg("operation_mode", OFF), "spegnimento"):
+                    return False
                 remember(OFF, cur_sp_raw)
                 return False
             if cur_mode == HEAT and cur_sp_raw != sp_raw:
                 print(f"   termostato: setpoint {cur_sp_raw / 10:.1f} → {TERMOSTATO_SP:g}")
-                if not DRY_RUN:
-                    fg_set(H, p["adjust_temperature"]["key"], sp_raw)
+                if rifiutato(fg("adjust_temperature", sp_raw), "setpoint"):
+                    return False
             print(f"   termostato: stanza {temp:.1f}° (fascia {EVA_MIN:g}–{EVA_MAX:g}), clima {MODE.get(cur_mode)}")
             remember(cur_mode, sp_raw if cur_mode == HEAT else cur_sp_raw)
             return False
@@ -894,7 +971,11 @@ def main():
                 print(f"   ⚠️ [{room['name']}] errore stanza: {e}")
                 room_errors.append(f"{room['name']}: {e}")
 
-        deum = leggi_deumidificatore(autostate)
+        try:   # un'eccezione qui non deve saltare save_autostate e il commit del giro (la cameretta risulterebbe «manuale»)
+            deum = leggi_deumidificatore(autostate)
+        except Exception as e:
+            print(f"⚠️ deumidificatore: errore imprevisto: {type(e).__name__}: {e}")
+            deum = None
         try:   # sensors.json è già scritto (prima del login FGLair): aggiungo lo stato del deumidificatore
             with open("sensors.json") as f:
                 pub = json.load(f)
