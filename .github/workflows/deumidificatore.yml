@@ -1,0 +1,43 @@
+name: deumidificatore
+
+# Comando al deumidificatore della cameretta, lanciato dal bot Telegram (val.town non può usare la
+# libreria Python di Midea). Dopo il comando lancia un giro del ponte, che aggiorna sensors.json.
+on:
+  workflow_dispatch:
+    inputs:
+      azione:
+        description: "acceso / spento / obiettivo"
+        required: true
+        type: choice
+        options: ["acceso", "spento", "obiettivo"]
+      valore:
+        description: "obiettivo in % (solo con «obiettivo»)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  comando:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - run: pip install --quiet -r requirements.txt
+      - name: Comando al deumidificatore
+        env:
+          MIDEA_EMAIL: ${{ secrets.MIDEA_EMAIL }}
+          MIDEA_PASSWORD: ${{ secrets.MIDEA_PASSWORD }}
+          AZIONE: ${{ inputs.azione }}
+          VALORE: ${{ inputs.valore }}
+        run: python deumidificatore_cmd.py "$AZIONE" $VALORE
+      - name: Giro del ponte subito (sensors.json aggiornato in 1-2 minuti)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bridge.yml --ref main
