@@ -20,6 +20,10 @@ TIMEOUT = 10
 # La libreria definisce ERROR_CODE_BUCKET_FULL = 38 (midea.py) ma non lo usa: il suo «tank_full» vale solo
 # con tank_level >= 100. Qui il valore è copiato, per non importare la libreria (pesante) già all'avvio del ponte.
 ERRORE_TANICA_PIENA = 38
+# Indirizzo europeo del cloud della nuova app. Quello della libreria, «mp-prod.appsmb.com», si risolve per regione:
+# dal Mac porta a mp-eu-prod, dai server di GitHub (Stati Uniti) a mp-us-prod, che non conosce gli account europei
+# e risponde 10004 «user route does not exist» (provato il 5/12). Quindi si parla sempre con l'Europa.
+API_EUROPA = "https://mp-eu-prod.appsmb.com/mas/v5/app/proxy?alias="
 
 
 @dataclass
@@ -42,10 +46,9 @@ def device_id(email):
 
 
 def credenziali(env):
-    """(email, password) dai segreti MIDEA_EMAIL e MIDEA_PASSWORD. Il 5/12 il primo accesso da GitHub ha avuto
-    10004 «user route does not exist» con la stessa email che dal Mac funzionava: un segreto incollato si porta
-    dietro spazi, a capo o maiuscole. L'email si ripulisce del tutto; dalla password si tolgono solo gli a capo
-    finali (gli spazi potrebbero farne parte)."""
+    """(email, password) dai segreti MIDEA_EMAIL e MIDEA_PASSWORD. Un segreto incollato può portarsi dietro spazi,
+    a capo o maiuscole: l'email si ripulisce del tutto; dalla password si tolgono solo gli a capo finali (gli spazi
+    potrebbero farne parte)."""
     return env.get("MIDEA_EMAIL", "").strip().lower(), env.get("MIDEA_PASSWORD", "").rstrip("\r\n")
 
 
@@ -118,10 +121,15 @@ def _connetti_vero(email, password):
     # 4 minuti in tutto. Qui i limiti si impostano PRIMA di autenticare.
     app = SUPPORTED_APPS[APP]
     cloud = MideaCloud(appkey=app["appkey"], account=email, password=password, appid=app["appid"],
-                       hmac_key=app.get("hmackey"), iot_key=app.get("iotkey"), api_url=app["apiurl"],
+                       hmac_key=app.get("hmackey"), iot_key=app.get("iotkey"), api_url=API_EUROPA,
                        proxied=app.get("proxied"), sign_key=app["signkey"], pushtoken=None, device_id=device_id(email))
     cloud.max_retries, cloud.request_timeout = 2, 10      # un solo nuovo tentativo
     try:
+        # La rotta dell'account si chiede all'Europa; la libreria poi mette in _api_url il «masUrl» della risposta,
+        # che è di nuovo mp-prod (risolto per regione): si rimette l'Europa. authenticate() salta la rotta, perché
+        # il paese è già noto, e da lì in poi accesso, elenco e comandi passano tutti da API_EUROPA.
+        cloud._get_region()
+        cloud._api_url = API_EUROPA
         cloud.authenticate()
     except CloudError as e:
         # Il server ha risposto con un codice d'errore. La libreria riconosce come rifiuto dell'accesso solo
