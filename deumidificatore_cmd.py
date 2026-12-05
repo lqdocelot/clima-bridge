@@ -23,7 +23,7 @@ def main(argv, env=os.environ):
         return 2
     # Sessione Midea salvata dal ponte (cifrata nel repo): niente accesso nuovo, quindi niente notifica sul telefono.
     # Sola lettura: questo workflow non fa commit. Se la sessione non vale, un solo accesso nuovo e si riprova.
-    sessione = deumidificatore.carica_sessione(password)
+    sessione = deumidificatore.carica_sessione(deumidificatore.segreto_sessione(env.get("AQARA_APP_KEY", ""), password))
     st = deumidificatore.Deumidificatore(email, password, sessione=sessione).imposta(**k)
     print(f"fatto: {'acceso' if st.acceso else 'spento'}, obiettivo {st.obiettivo}%, umidità {st.umid}%")
     return 0

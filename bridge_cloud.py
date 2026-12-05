@@ -238,12 +238,18 @@ DEUM_SCADENZA = 60
 MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": sessione Midea CIFRATA (il repo è pubblico)
 
 
+def _segreto_midea():
+    """Segreto del file di sessione: segreto casuale del repo (AQARA_APP_KEY) + password Midea. Senza AQARA_APP_KEY
+    è None: niente file di sessione, né lettura né scrittura, si fa il login come prima (mai una chiave debole)."""
+    return deumidificatore.segreto_sessione(AQARA_APP_KEY, MIDEA_PASSWORD)
+
+
 def _salva_sessione_midea(deum, caricata):
     """Salva la sessione solo se è cambiata (niente commit inutili) e mai in DRY_RUN. Non solleva mai."""
     try:
         nuova = deum.sessione
         if nuova and nuova != caricata and deum.nuovo_accesso and not DRY_RUN:
-            deumidificatore.salva_sessione(MIDEA_PASSWORD, nuova, MIDEA_SESSIONE_FILE)
+            deumidificatore.salva_sessione(_segreto_midea(), nuova, MIDEA_SESSIONE_FILE)
     except Exception as e:
         print("   ⚠️ salvataggio sessione Midea fallito:", e)
 
@@ -262,7 +268,7 @@ def leggi_deumidificatore(autostate):
         return None
     # Sessione Midea riusata (5/12): un accesso nuovo a ogni giro fa suonare sul telefono la notifica «è stato
     # effettuato l'accesso» ogni 15 minuti. La sessione sta nel repo, cifrata con la password Midea.
-    sessione = deumidificatore.carica_sessione(MIDEA_PASSWORD, MIDEA_SESSIONE_FILE)
+    sessione = deumidificatore.carica_sessione(_segreto_midea(), MIDEA_SESSIONE_FILE)
     if sessione is not None and int(autostate.get("_deum_sessione_ko", 0)) >= DEUM_SESSIONE_GIRI_KO:
         # La sessione salvata non ha mai avuto una risposta valida da DEUM_SESSIONE_GIRI_KO giri: se il cloud segnala
         # la scadenza in un modo che non riconosciamo (sembrerebbe un errore di rete), non si resterebbe bloccati.

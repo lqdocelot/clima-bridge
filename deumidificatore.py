@@ -14,7 +14,7 @@ l'accesso». Dopo un accesso si può salvare lo stato della sessione (esporta_se
 (_ripristina_vero) senza rifare il login. Nella libreria 0.10.7 per la sessione «proxied» (MSmartHome) servono solo:
 la risposta del login (uid, accessToken, randomData, mdata.accessToken), l'id d'accesso (_login_id) e la regione
 (_country_code, _id_adapt); la chiave dei dati si ricava dall'accessToken (set_access_token). La password non serve.
-Il file con la sessione sta nel repo (pubblico): solo cifrato, con chiave derivata dalla password Midea.
+Il file con la sessione sta nel repo (pubblico): solo cifrato, con chiave derivata da un segreto forte più la password Midea.
 """
 import base64
 import hashlib
@@ -192,26 +192,39 @@ def _ripristina_vero(email, password, sessione):
     return cloud
 
 
-def _chiave_sessione(password):
-    """Chiave Fernet = sha256 della password Midea: cambiata la password, la sessione vecchia non si legge più
-    (e si rifà l'accesso), nessun segreto in più da gestire."""
+def segreto_sessione(*parti):
+    """Segreto per cifrare il file della sessione: le parti (es. un segreto casuale del repo e la password Midea)
+    unite da «:». None se manca anche una sola parte: senza un segreto forte il file non si usa (mai una chiave
+    debole: il repo è pubblico e la password da sola si potrebbe indovinare offline)."""
+    return ":".join(parti) if parti and all(parti) else None
+
+
+def _chiave_sessione(segreto):
+    """Chiave Fernet = sha256 del segreto: cambiato un componente (es. la password Midea), la sessione vecchia non
+    si legge più (e si rifà l'accesso)."""
     from cryptography.fernet import Fernet
-    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(password.encode()).digest()))
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(segreto.encode()).digest()))
 
 
-def carica_sessione(password, percorso=None):
-    """Sessione salvata (cifrata) o None se il file manca, è illeggibile o è cifrato con un'altra password."""
+def carica_sessione(segreto, percorso=None):
+    """Sessione salvata (cifrata) o None se il segreto manca, il file manca, è illeggibile o è cifrato con un altro segreto."""
+    if not segreto:
+        return None
     try:
         with open(percorso or SESSIONE_FILE, "rb") as f:
-            dati = json.loads(_chiave_sessione(password).decrypt(f.read()).decode())
+            dati = json.loads(_chiave_sessione(segreto).decrypt(f.read()).decode())
         return dati if isinstance(dati, dict) else None
     except Exception:
         return None
 
 
-def salva_sessione(password, sessione, percorso=None):
+def salva_sessione(segreto, sessione, percorso=None):
+    """Scrive la sessione cifrata. Senza segreto non scrive nulla (False)."""
+    if not segreto:
+        return False
     with open(percorso or SESSIONE_FILE, "wb") as f:
-        f.write(_chiave_sessione(password).encrypt(json.dumps(sessione).encode()))
+        f.write(_chiave_sessione(segreto).encrypt(json.dumps(sessione).encode()))
+    return True
 
 
 def _sessione_non_valida(e):

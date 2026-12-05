@@ -39,6 +39,7 @@ jobs:
         env:
           MIDEA_EMAIL: ${{ secrets.MIDEA_EMAIL }}
           MIDEA_PASSWORD: ${{ secrets.MIDEA_PASSWORD }}
+          AQARA_APP_KEY: ${{ secrets.AQARA_APP_KEY }}   # con la password cifra la sessione Midea salvata
           AZIONE: ${{ inputs.azione }}
           VALORE: ${{ inputs.valore }}
         run: python deumidificatore_cmd.py "$AZIONE" "$VALORE"
