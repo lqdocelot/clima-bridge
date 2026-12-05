@@ -21,10 +21,8 @@ const EMERGENCY_URL =
   "https://raw.githubusercontent.com/lqdocelot/clima-bridge/main/emergency.json";
 const BACHECA_REPO = "lqdocelot/bacheca-frigo"; // bacheca del frigo (Kindle): workflow genera.yml
 const GIORNATE: Record<string, string> = {
-  upper: "Upper",
-  lower: "Lower",
+  allenamento: "Allenamento",
   riposo: "Riposo",
-  scarica: "Scarica",
 };
 
 const OFF = 0, COOL = 3, DRY = 4, FAN = 5, HEAT = 6;
@@ -265,13 +263,9 @@ export function dataDieta(now = new Date()): { iso: string; label: string } {
 function menuDieta() {
   return {
     inline_keyboard: [
-      [{ text: "Upper", callback_data: "D:upper" }, {
-        text: "Lower",
-        callback_data: "D:lower",
-      }],
-      [{ text: "Riposo", callback_data: "D:riposo" }, {
-        text: "Scarica",
-        callback_data: "D:scarica",
+      [{ text: "Allenamento", callback_data: "D:allenamento" }, {
+        text: "Riposo",
+        callback_data: "D:riposo",
       }],
     ],
   };
