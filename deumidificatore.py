@@ -41,6 +41,14 @@ def device_id(email):
     return hashlib.md5(("clima-bridge:" + email).encode()).hexdigest()[:16]
 
 
+def credenziali(env):
+    """(email, password) dai segreti MIDEA_EMAIL e MIDEA_PASSWORD. Il 5/12 il primo accesso da GitHub ha avuto
+    10004 «user route does not exist» con la stessa email che dal Mac funzionava: un segreto incollato si porta
+    dietro spazi, a capo o maiuscole. L'email si ripulisce del tutto; dalla password si tolgono solo gli a capo
+    finali (gli spazi potrebbero farne parte)."""
+    return env.get("MIDEA_EMAIL", "").strip().lower(), env.get("MIDEA_PASSWORD", "").rstrip("\r\n")
+
+
 def con_scadenza(funzione, secondi):
     """Esegue funzione() con un tetto di tempo complessivo. Se non finisce in tempo solleva TimeoutError
     (il thread, daemon, viene chiuso all'uscita del processo: non trattiene il job). Se la funzione solleva,

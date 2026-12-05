@@ -211,8 +211,7 @@ TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Deumidificatore Midea della cameretta (4/12/2026): credenziali dell'app SmartHome nei segreti GitHub.
 # Senza credenziali il ponte non lo legge (nessun errore, nessun avviso).
-MIDEA_EMAIL = os.environ.get("MIDEA_EMAIL", "")
-MIDEA_PASSWORD = os.environ.get("MIDEA_PASSWORD", "")
+MIDEA_EMAIL, MIDEA_PASSWORD = deumidificatore.credenziali(os.environ)
 # Tetto di tempo (secondi) per l'intera lettura del deumidificatore (accesso + elenco + stato): il job dura 4 minuti
 # e il resto del giro (climi, registro, commit) non deve aspettare un cloud lento. Scaduto = «non risponde».
 DEUM_SCADENZA = 60

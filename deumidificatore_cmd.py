@@ -8,7 +8,7 @@ import deumidificatore
 
 
 def main(argv, env=os.environ):
-    email, password = env.get("MIDEA_EMAIL", ""), env.get("MIDEA_PASSWORD", "")
+    email, password = deumidificatore.credenziali(env)
     if not (email and password):
         print("mancano MIDEA_EMAIL / MIDEA_PASSWORD")
         return 2
