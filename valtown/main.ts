@@ -523,7 +523,7 @@ export default async function (req: Request): Promise<Response> {
         chat_id: chat,
         text: `▶️ ${ROOMS[k].name}: torna in automatico tra 1-2 minuti.` +
           (k === "C"
-            ? "\nD'inverno: termostato 19,5–20,5° col clima (caldo a 22)."
+            ? "\nD'inverno: termostato col sensore della stanza, ventola silenziosa."
             : "\nD'inverno: caldo a 24°, ventola minima, alette in alto."),
       });
     } else {

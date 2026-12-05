@@ -74,8 +74,22 @@ def parse_termostato_eva(valore, predefinito=(19.5, 20.5)):
         return predefinito
 
 
+def parse_setpoint(valore, predefinito=22.0, limiti=(16.0, 30.0)):
+    """Setpoint del clima quando il termostato accende (es. «24», «24,5»), arrotondato al mezzo grado. Serve alle
+    prove notturne con la ventola silenziosa (5/12): si cambia dalla variabile TERMOSTATO_SP senza toccare il codice.
+    Un valore malformato o fuori dai limiti non fa mai fallire l'import: avviso e valore predefinito."""
+    try:
+        sp = round(float(str(valore).replace(",", ".")) * 2) / 2
+        if not limiti[0] <= sp <= limiti[1]:
+            raise ValueError(f"fuori da {limiti[0]:g}–{limiti[1]:g}")
+        return sp
+    except ValueError as e:
+        print(f"⚠️ TERMOSTATO_SP={valore!r} non valido ({e}): uso {predefinito:g}")
+        return predefinito
+
+
 EVA_MIN, EVA_MAX = parse_termostato_eva(os.environ.get("TERMOSTATO_EVA") or "19.5-20.5")
-TERMOSTATO_SP = 22.0
+TERMOSTATO_SP = parse_setpoint(os.environ.get("TERMOSTATO_SP") or "22")
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
@@ -121,7 +135,8 @@ REGISTRO_CLIMI = [("AC000W002919142", "soggiorno"), ("AC000W002919128", "eva")]
 REGISTRO_COLONNE = (["ora_utc", "ora_it", "stagione", "target", "emergenza", "esterno", "esterno_media_oggi", "fonte_sensori"]
                     + [f"{k}_{x}" for _, k in REGISTRO_STANZE for x in ("t", "h")]
                     + [f"clima_{k}_{x}" for _, k in REGISTRO_CLIMI for x in ("modo", "setpoint", "ventola", "interna", "manuale")]
-                    + ["deum_acceso", "deum_umid", "deum_obiettivo", "deum_modo", "deum_ventola", "deum_tanica", "deum_notte"])
+                    + ["deum_acceso", "deum_umid", "deum_obiettivo", "deum_modo", "deum_ventola", "deum_tanica", "deum_notte"]
+                    + ["termostato_min", "termostato_max", "termostato_sp"])   # impostazioni delle prove notturne (5/12)
 STATO_CLIMI = {}   # dsn -> stato letto in control_room, per il registro
 
 
@@ -133,7 +148,8 @@ def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media
     """La riga del registro come dizionario colonna → testo (vuoto dove il dato manca)."""
     r = {"ora_utc": adesso.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ora_it": adesso.strftime("%Y-%m-%d %H:%M"),
          "stagione": stagione, "target": _num(target), "emergenza": emergenza, "esterno": _num(esterno),
-         "esterno_media_oggi": _num(esterno_media), "fonte_sensori": fonte}
+         "esterno_media_oggi": _num(esterno_media), "fonte_sensori": fonte,
+         "termostato_min": _num(EVA_MIN), "termostato_max": _num(EVA_MAX), "termostato_sp": _num(TERMOSTATO_SP)}
     for sid, k in REGISTRO_STANZE:
         v = readings.get(sid) or {}
         r[f"{k}_t"], r[f"{k}_h"] = _num(v.get("temp")), _num(v.get("hum"))
