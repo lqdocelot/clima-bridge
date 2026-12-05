@@ -228,6 +228,7 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Deumidificatore Midea della cameretta (4/12/2026): credenziali dell'app SmartHome nei segreti GitHub.
 # Senza credenziali il ponte non lo legge (nessun errore, nessun avviso).
 MIDEA_EMAIL, MIDEA_PASSWORD = deumidificatore.credenziali(os.environ)
+DEUM_PAUSA_ACCESSO = 3600   # secondi di pausa della lettura dopo un rifiuto dell'accesso Midea
 # Tetto di tempo (secondi) per l'intera lettura del deumidificatore (accesso + elenco + stato): il job dura 4 minuti
 # e il resto del giro (climi, registro, commit) non deve aspettare un cloud lento. Scaduto = «non risponde».
 DEUM_SCADENZA = 60
@@ -236,12 +237,14 @@ DEUM_SCADENZA = 60
 def leggi_deumidificatore(autostate):
     """Stato del deumidificatore (deumidificatore.Stato) o None. Avvisi Telegram una volta sola:
     cloud che non risponde e che torna, tanica piena, password rifiutata. Dopo un rifiuto della password
-    si riprova solo ogni 6 ore: 96 accessi sbagliati al giorno farebbero bloccare l'account.
+    si riprova dopo DEUM_PAUSA_ACCESSO (un'ora): 96 accessi sbagliati al giorno farebbero bloccare l'account,
+    e una pausa più lunga lascerebbe la notte senza deumidificatore (5/12, richiesta di Alessandro).
+    La pausa vale solo per questa lettura: termostato, climi e comandi del bot non si fermano.
     Un errore qui non ferma mai il giro."""
     if not (MIDEA_EMAIL and MIDEA_PASSWORD):
         return None
     ko = autostate.get("_deum_accesso_ko")
-    if ko and time.time() - float(ko) < 6 * 3600:
+    if ko and time.time() - float(ko) < DEUM_PAUSA_ACCESSO:
         return None
     try:
         st = deumidificatore.con_scadenza(
@@ -251,7 +254,7 @@ def leggi_deumidificatore(autostate):
         if type(e).__name__ == "CloudAuthenticationError":
             if not ko:
                 notify(f"⚠️ Deumidificatore: Midea rifiuta l'accesso ({e}). "
-                       "Controlla email e password nei segreti MIDEA_*; riprovo ogni 6 ore.")
+                       "Controlla email e password nei segreti MIDEA_*; riprovo fra un'ora.")
             autostate["_deum_accesso_ko"] = time.time()
             return None
         n = int(autostate.get("_deum_errori", 0)) + 1
