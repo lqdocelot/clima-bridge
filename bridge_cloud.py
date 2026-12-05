@@ -228,10 +228,24 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Deumidificatore Midea della cameretta (4/12/2026): credenziali dell'app SmartHome nei segreti GitHub.
 # Senza credenziali il ponte non lo legge (nessun errore, nessun avviso).
 MIDEA_EMAIL, MIDEA_PASSWORD = deumidificatore.credenziali(os.environ)
+DEUM_SESSIONE_GIRI_KO = 3   # giri di fila senza una risposta valida con la sessione salvata, poi la si ignora una volta
 DEUM_PAUSA_ACCESSO = 3600   # secondi di pausa della lettura dopo un rifiuto dell'accesso Midea
 # Tetto di tempo (secondi) per l'intera lettura del deumidificatore (accesso + elenco + stato): il job dura 4 minuti
 # e il resto del giro (climi, registro, commit) non deve aspettare un cloud lento. Scaduto = «non risponde».
 DEUM_SCADENZA = 60
+
+
+MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": sessione Midea CIFRATA (il repo è pubblico)
+
+
+def _salva_sessione_midea(deum, caricata):
+    """Salva la sessione solo se è cambiata (niente commit inutili) e mai in DRY_RUN. Non solleva mai."""
+    try:
+        nuova = deum.sessione
+        if nuova and nuova != caricata and deum.nuovo_accesso and not DRY_RUN:
+            deumidificatore.salva_sessione(MIDEA_PASSWORD, nuova, MIDEA_SESSIONE_FILE)
+    except Exception as e:
+        print("   ⚠️ salvataggio sessione Midea fallito:", e)
 
 
 def leggi_deumidificatore(autostate):
@@ -246,10 +260,27 @@ def leggi_deumidificatore(autostate):
     ko = autostate.get("_deum_accesso_ko")
     if ko and time.time() - float(ko) < DEUM_PAUSA_ACCESSO:
         return None
+    # Sessione Midea riusata (5/12): un accesso nuovo a ogni giro fa suonare sul telefono la notifica «è stato
+    # effettuato l'accesso» ogni 15 minuti. La sessione sta nel repo, cifrata con la password Midea.
+    sessione = deumidificatore.carica_sessione(MIDEA_PASSWORD, MIDEA_SESSIONE_FILE)
+    if sessione is not None and int(autostate.get("_deum_sessione_ko", 0)) >= DEUM_SESSIONE_GIRI_KO:
+        # La sessione salvata non ha mai avuto una risposta valida da DEUM_SESSIONE_GIRI_KO giri: se il cloud segnala
+        # la scadenza in un modo che non riconosciamo (sembrerebbe un errore di rete), non si resterebbe bloccati.
+        # Per questo giro la si ignora: un accesso nuovo (e un'unica notifica sul telefono).
+        print("   Midea: sessione salvata ignorata (nessuna risposta valida negli ultimi giri)")
+        sessione = None
+        autostate["_deum_sessione_ko"] = 0
+    deum = deumidificatore.Deumidificatore(MIDEA_EMAIL, MIDEA_PASSWORD, sessione=sessione)
     try:
-        st = deumidificatore.con_scadenza(
-            lambda: deumidificatore.Deumidificatore(MIDEA_EMAIL, MIDEA_PASSWORD).stato(), DEUM_SCADENZA)
+        st = deumidificatore.con_scadenza(deum.stato, DEUM_SCADENZA)
     except Exception as e:
+        _salva_sessione_midea(deum, sessione)   # un accesso riuscito vale anche se poi la lettura fallisce
+        if deum.nuovo_accesso:
+            print("   Midea: nuovo accesso a Midea")
+        if sessione is not None and not deum.sessione_valida:
+            autostate["_deum_sessione_ko"] = int(autostate.get("_deum_sessione_ko", 0)) + 1
+        else:
+            autostate.pop("_deum_sessione_ko", None)
         print(f"⚠️ deumidificatore non letto: {type(e).__name__}: {e}")
         if type(e).__name__ == "CloudAuthenticationError":
             if not ko:
@@ -262,6 +293,9 @@ def leggi_deumidificatore(autostate):
         if n == 2:   # solo dopo due giri falliti di fila: un intoppo passeggero non merita un messaggio
             notify("⚠️ Deumidificatore: il cloud Midea non risponde. Il resto del ponte continua.")
         return None
+    _salva_sessione_midea(deum, sessione)
+    autostate.pop("_deum_sessione_ko", None)
+    print("   Midea: nuovo accesso a Midea" if deum.nuovo_accesso else "   Midea: sessione Midea riusata")
     autostate.pop("_deum_accesso_ko", None)
     if int(autostate.get("_deum_errori", 0)) >= 2:
         notify("✅ Deumidificatore di nuovo raggiungibile.")

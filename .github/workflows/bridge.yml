@@ -69,6 +69,8 @@ jobs:
           git config user.name clima
           git config user.email clima@local
           git add autostate.json sensors.json aqara_token.enc data/   # data/ = registro delle temperature
+          # sessione Midea CIFRATA (repo pubblico); manca finché il primo accesso non è riuscito: git add fallirebbe
+          if [ -f midea_sessione.enc ]; then git add midea_sessione.enc; fi
           if git diff --staged --quiet; then
             echo "nessun cambio di stato"
           else

@@ -21,7 +21,10 @@ def main(argv, env=os.environ):
     else:
         print("uso: acceso | spento | obiettivo N")
         return 2
-    st = deumidificatore.Deumidificatore(email, password).imposta(**k)
+    # Sessione Midea salvata dal ponte (cifrata nel repo): niente accesso nuovo, quindi niente notifica sul telefono.
+    # Sola lettura: questo workflow non fa commit. Se la sessione non vale, un solo accesso nuovo e si riprova.
+    sessione = deumidificatore.carica_sessione(password)
+    st = deumidificatore.Deumidificatore(email, password, sessione=sessione).imposta(**k)
     print(f"fatto: {'acceso' if st.acceso else 'spento'}, obiettivo {st.obiettivo}%, umidità {st.umid}%")
     return 0
 
