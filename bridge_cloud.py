@@ -16,7 +16,7 @@ import json
 import os
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -94,6 +94,12 @@ TERMOSTATO_SP = parse_setpoint(os.environ.get("TERMOSTATO_SP") or "22")
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
 MORNING_OFF_SPAN = 1.5
+# Ritorno serale in automatico della cameretta (7/12/2026, «la notte deve essere sempre attivo»): d'inverno,
+# a quest'ora la stanza col termostato torna in automatico come con ▶️ Auto, se durante il giorno era rimasta
+# in manuale (timer del clima, telecomando, bot). Una volta a sera, al primo giro utile entro AUTO_SERA_SPAN ore.
+# 'no' = disattivato.
+AUTO_SERA = parse_hhmm(os.environ.get("AUTO_SERA", "21:00"))
+AUTO_SERA_SPAN = 1.5
 MAX_DELTA = float(os.environ.get("MAX_DELTA", "6.0"))      # cap Δ interno-esterno (anti shock termico)
 MAINTENANCE_MAX = float(os.environ.get("MAINTENANCE_MAX", "28.0"))  # via di casa: raffresca solo sopra questa
 # Umidità. Di GIORNO (DAY_FROM→DAY_TO) la soglia è più severa e ha la precedenza: appena si
@@ -686,6 +692,22 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
             actions.append(f"{room['name']}: caldo spento (spegnimento delle {int(MORNING_OFF)}:{round(MORNING_OFF % 1 * 60):02d})")
             return False
         fatti[dsn] = oggi
+
+    # 1c) RITORNO SERALE IN AUTOMATICO — d'inverno, nella stanza col termostato. Un manuale rimasto dal giorno
+    #     si azzera come fa ▶️ Auto (comfort_reset): via la memoria, e il termostato decide già in questo giro.
+    #     Una volta a sera, segnato anche se era già in automatico: un cambio a mano fatto dopo resta rispettato.
+    #     L'emergenza è gestita sopra e vince. La sera si conta dall'ora di inizio (vale anche oltre mezzanotte).
+    if heat and room.get("termostato") and AUTO_SERA is not None:
+        sere = autostate.setdefault("_auto_sera", {})
+        sera = (adesso - timedelta(hours=AUTO_SERA)).date().isoformat()
+        if in_window(ora, AUTO_SERA, (AUTO_SERA + AUTO_SERA_SPAN) % 24) and sere.get(dsn) != sera:
+            sere[dsn] = sera
+            if st.get("manual"):
+                autostate.pop(dsn, None)
+                st = {}
+                print("   🌙 sera: torna in automatico per la notte")
+                actions.append(f"{room['name']}: torna in automatico per la notte "
+                               f"({int(AUTO_SERA)}:{round(AUTO_SERA % 1 * 60):02d})")
 
     # 2) OVERRIDE MANUALE STICKY — resta finché non si preme ▶️ Comfort (comfort.yml azzera il flag).
     if st.get("manual"):
