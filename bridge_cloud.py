@@ -328,11 +328,9 @@ AQARA_KEY_ID = os.environ.get("AQARA_KEY_ID", "")
 AQARA_APP_KEY = os.environ.get("AQARA_APP_KEY", "")
 AQARA_REFRESH_TOKEN = os.environ.get("AQARA_REFRESH_TOKEN", "")  # solo bootstrap iniziale
 AQARA_TOKEN_FILE = "aqara_token.enc"  # token persistito CIFRATO (il repo è pubblico)
-# Sorgente LOCALE dei sensori: il Mac in casa legge i 4 sensori Aqara via Matter (hub M2,
-# pairing del 29/05 ancora valido) e pubblica qui — nessun cloud Aqara, nessuna approvazione.
-# Usato solo se il file è più fresco di MATTER_MAX_AGE (altrimenti il Mac è spento/fuori casa).
-MATTER_FILE = "sensors_matter.json"
-MATTER_MAX_AGE = float(os.environ.get("MATTER_MAX_AGE", "2700"))  # 45 min
+# I sensori si leggono SOLO dal cloud Aqara: tutto il controllo gira online, nessun computer di casa
+# nella catena. (Fino al 6/12/2026 c'era anche la lettura via Matter pubblicata dal Mac: tolta perché
+# quando il Mac si fermava il ponte usava per 45 minuti una temperatura vecchia.)
 
 
 def notify(text):
@@ -442,25 +440,6 @@ def pick_season(prev, mean, today):
         return prev
     md = (today.month, today.day)
     return "inverno" if md >= (10, 15) or md <= (4, 15) else "estate"
-
-
-def matter_readings():
-    """Letture pubblicate dal Mac via Matter (LAN). {} se il file manca, è illeggibile o è
-    troppo vecchio — in quel caso si passa alle sorgenti successive senza far danni."""
-    try:
-        d = json.load(open(MATTER_FILE))
-        age = now_it().timestamp() - float(d.get("updated", 0))
-        if age > MATTER_MAX_AGE:
-            print(f"   (sensori Matter stantii: {age/60:.0f} min fa → ignorati)")
-            return {}
-        out = {}
-        for did, v in (d.get("rooms") or {}).items():
-            t = v.get("temp")
-            if t is not None:
-                out[did] = {"temp": float(t), "hum": (float(v["hum"]) if v.get("hum") is not None else None)}
-        return out
-    except Exception:
-        return {}
 
 
 class AqaraNotConfigured(RuntimeError):
@@ -959,19 +938,13 @@ def main():
             until = datetime.fromtimestamp(float(em.get("until", 0)), TZ_ROME).strftime("%d/%m %H:%M")
             print(f"🆘 EMERGENZA ATTIVA: {emerg} (fino a {until}) — bypass dell'automatismo normale")
 
-        # Sorgenti sensori in ordine: 1) Matter locale (Mac in casa) 2) cloud Aqara 3) sensore interno clima
+        # Sensori: solo il cloud Aqara (tutto online). Se non risponde, ripiego d'emergenza sul clima, con avviso.
         STATO_CLIMI.clear()
-        readings = matter_readings()
-        da_matter = bool(readings)
+        readings = {}
         aqara_skipped = True
-        if readings:
-            aqara_ok = True
-            print("Sensori via Matter (locale):",
-                  {k[-6:]: f"{v['temp']:.1f}°C/{v['hum']:.0f}%" if v['hum'] is not None else f"{v['temp']:.1f}°C"
-                   for k, v in readings.items()})
-        elif not AQARA_ENABLED:
+        if not AQARA_ENABLED:
             aqara_ok = False
-            print("Nessun dato Matter e Aqara disattivato → temperatura interna dei climi")
+            print("Aqara disattivato → temperatura interna dei climi")
         else:
             aqara_skipped = False   # tentiamo davvero il cloud: un fallimento va notificato
             try:
@@ -1059,7 +1032,7 @@ def main():
         try:
             scrivi_registro(now_it(), riga_registro(
                 now_it(), stagione=season, target=target, emergenza=emerg or "none", esterno=out, esterno_media=mean,
-                fonte="matter" if da_matter else ("aqara" if readings else "nessuno"),
+                fonte="aqara" if readings else "nessuno",
                 readings=readings, stati=STATO_CLIMI, autostate=autostate, deum=deum))
         except Exception as e:
             print("registro err:", e)
