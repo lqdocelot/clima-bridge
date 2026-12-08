@@ -88,8 +88,23 @@ def parse_setpoint(valore, predefinito=22.0, limiti=(16.0, 30.0)):
         return predefinito
 
 
+def parse_alette(valore, predefinito=5, limiti=(1, 6)):
+    """Posizione delle alette su-giù della cameretta quando il termostato accende il caldo (8/12/2026, Alessandro:
+    «devono spingere in basso anziché in alto»): 1 = tutte in alto, 6 = tutte in basso (il clima ne ha 6).
+    Si cambia dalla variabile ALETTE_EVA. Un valore malformato o fuori dai limiti non fa mai fallire l'import."""
+    try:
+        n = int(str(valore).strip())
+        if not limiti[0] <= n <= limiti[1]:
+            raise ValueError(f"fuori da {limiti[0]}–{limiti[1]}")
+        return n
+    except ValueError as e:
+        print(f"⚠️ ALETTE_EVA={valore!r} non valido ({e}): uso {predefinito}")
+        return predefinito
+
+
 EVA_MIN, EVA_MAX = parse_termostato_eva(os.environ.get("TERMOSTATO_EVA") or "19.5-20.5")
 TERMOSTATO_SP = parse_setpoint(os.environ.get("TERMOSTATO_SP") or "22")
+ALETTE_EVA = parse_alette(os.environ.get("ALETTE_EVA") or "5")
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
@@ -802,7 +817,9 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 return True
 
             def accendi_caldo():
-                """Caldo a 22 con ventola minima e alette in alto. False se modo o setpoint sono stati rifiutati."""
+                """Caldo a TERMOSTATO_SP con ventola minima e alette verso il basso (ALETTE_EVA, dall'8/12/2026: in alto
+                l'aria calda restava al soffitto e il getto scendeva sul letto davanti). False se modo o setpoint
+                sono stati rifiutati. Le alette si mettono solo all'accensione: un ritocco col telecomando resta."""
                 if rifiutato(fg("operation_mode", HEAT), "accensione del caldo"):
                     return False
                 fg("fan_speed", FAN_QUIET)
@@ -811,7 +828,7 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 if "af_vertical_swing" in p:
                     fg("af_vertical_swing", 0)
                 if "af_vertical_direction" in p:
-                    fg("af_vertical_direction", 1)
+                    fg("af_vertical_direction", ALETTE_EVA)
                 return True
 
             if src == "clima":
