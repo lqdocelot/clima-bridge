@@ -258,6 +258,78 @@ DEUM_SCADENZA = 60
 
 MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": sessione Midea CIFRATA (il repo è pubblico)
 
+# Accensione del deumidificatore (8/12/2026, richiesta di Alessandro): MAI di notte. Il controllo dell'umidità parte
+# alle 9 nei giorni feriali e alle 10 il sabato, la domenica e nei festivi, e dura fino alle 18. Se la cameretta
+# supera DEUM_SOGLIA_AVVIO ed è spento, il ponte lo accende UNA volta al giorno: se poi qualcuno lo spegne a mano,
+# resta spento fino al giorno dopo. Di sera lo spegne chi va a dormire, come prima: il ponte non lo spegne mai.
+DEUM_AVVIO_FERIALE, DEUM_AVVIO_FESTIVO = 9, 10
+DEUM_AVVIO_FINE = 18          # dopo le 18 nessuna prima accensione: non deve partire a sera, nella stanza dei bimbi
+DEUM_SOGLIA_AVVIO = 60        # % di umidità della cameretta oltre la quale lo si accende
+# Festivi a data fissa: nazionali più San Giovanni (24/6), festa di Torino. Pasquetta si calcola.
+FESTIVI_FISSI = {(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (6, 24), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)}
+
+
+def _pasqua(anno):
+    """Domenica di Pasqua (calendario gregoriano, algoritmo di Meeus/Jones/Butcher)."""
+    a, b, c = anno % 19, anno // 100, anno % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mese = (h + l - 7 * m + 114) // 31
+    giorno = (h + l - 7 * m + 114) % 31 + 1
+    return datetime(anno, mese, giorno).date()
+
+
+def giorno_festivo(giorno):
+    """True nei festivi (nazionali, Pasquetta e San Giovanni). Sabato e domenica li guarda ora_avvio_deum."""
+    if (giorno.month, giorno.day) in FESTIVI_FISSI:
+        return True
+    return giorno.toordinal() == _pasqua(giorno.year).toordinal() + 1   # Pasquetta
+
+
+def ora_avvio_deum(giorno):
+    """Ora (locale) da cui parte il controllo del deumidificatore: 9 nei feriali, 10 sabato, domenica e festivi."""
+    return DEUM_AVVIO_FESTIVO if giorno.weekday() >= 5 or giorno_festivo(giorno) else DEUM_AVVIO_FERIALE
+
+
+def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
+    """Accende il deumidificatore se è ora e se serve; ritorna lo stato aggiornato (o st così com'è).
+    autostate['_deum_avvio'] = giorno (AAAA-MM-GG) in cui è già stato acceso (dal ponte o a mano): quel giorno non
+    lo si tocca più. '_deum_avvio_ko' = giorno di un comando fallito, per avvisare una volta sola. Non solleva mai."""
+    oggi = adesso.date().isoformat()
+    h = adesso.hour + adesso.minute / 60
+    if not ora_avvio_deum(adesso.date()) <= h < DEUM_AVVIO_FINE or autostate.get("_deum_avvio") == oggi:
+        return st
+    if st.acceso:          # già acceso (a mano o da prima): per oggi va bene così
+        autostate["_deum_avvio"] = oggi
+        autostate.pop("_deum_avvio_ko", None)
+        return st
+    if st.tanica:          # con la tanica piena non deumidifica: l'avviso della tanica è già partito
+        return st
+    umid, fonte = (umid_stanza, "cameretta") if umid_stanza is not None else (st.umid, "deumidificatore")
+    if umid is None or umid <= DEUM_SOGLIA_AVVIO:
+        return st
+    if DRY_RUN:
+        print(f"   [PROVA] accenderei il deumidificatore: umidità {fonte} {umid:.0f}%")
+        return st
+    try:
+        nuovo = deumidificatore.con_scadenza(lambda: deum.imposta(acceso=True), DEUM_SCADENZA)
+    except Exception as e:
+        print(f"⚠️ deumidificatore non acceso: {type(e).__name__}: {e}")
+        if autostate.get("_deum_avvio_ko") != oggi:
+            notify(f"⚠️ Deumidificatore della cameretta: non sono riuscito ad accenderlo ({type(e).__name__}). "
+                   "Riprovo fra un quarto d'ora.")
+        autostate["_deum_avvio_ko"] = oggi
+        return st
+    autostate["_deum_avvio"] = oggi
+    autostate.pop("_deum_avvio_ko", None)
+    notify(f"💧 Deumidificatore della cameretta acceso: umidità {umid:.0f}%"
+           + ("" if fonte == "cameretta" else " (letta dal deumidificatore)") + ".")
+    return nuovo
+
 
 def _segreto_midea():
     """Segreto del file di sessione: segreto casuale del repo (AQARA_APP_KEY) + password Midea. Senza AQARA_APP_KEY
@@ -275,12 +347,14 @@ def _salva_sessione_midea(deum, caricata):
         print("   ⚠️ salvataggio sessione Midea fallito:", e)
 
 
-def leggi_deumidificatore(autostate):
+def leggi_deumidificatore(autostate, umid_stanza=None):
     """Stato del deumidificatore (deumidificatore.Stato) o None. Avvisi Telegram una volta sola:
     cloud che non risponde e che torna, tanica piena, password rifiutata. Dopo un rifiuto della password
     si riprova dopo DEUM_PAUSA_ACCESSO (un'ora): 96 accessi sbagliati al giorno farebbero bloccare l'account,
     e una pausa più lunga lascerebbe la notte senza deumidificatore (5/12, richiesta di Alessandro).
     La pausa vale solo per questa lettura: termostato, climi e comandi del bot non si fermano.
+    Dopo la lettura, l'accensione del mattino (avvia_deumidificatore) con umid_stanza, l'umidità della cameretta
+    dal suo sensore (None se manca: si usa quella letta dal deumidificatore).
     Un errore qui non ferma mai il giro."""
     if not (MIDEA_EMAIL and MIDEA_PASSWORD):
         return None
@@ -332,7 +406,7 @@ def leggi_deumidificatore(autostate):
     autostate["_deum_tanica"] = bool(st.tanica)
     print(f"Deumidificatore: {'acceso' if st.acceso else 'spento'}, umidità {st.umid}%, obiettivo {st.obiettivo}%, "
           f"modo {st.modo}, ventola {st.ventola}{', TANICA PIENA' if st.tanica else ''}")
-    return st
+    return avvia_deumidificatore(deum, st, umid_stanza, autostate, now_it())
 PRESENCE_URL = os.environ.get("PRESENCE_URL", "")
 # Interruttore presenza: se 'false' il ponte ignora presence.json e assume sempre "casa"
 # (nessuno spegnimento per 'tutti fuori'). Disattivata finché non c'è un aggiornatore
@@ -1051,7 +1125,8 @@ def main():
                 room_errors.append(f"{room['name']}: {e}")
 
         try:   # un'eccezione qui non deve saltare save_autostate e il commit del giro (la cameretta risulterebbe «manuale»)
-            deum = leggi_deumidificatore(autostate)
+            sens_eva = next(r["sensor"] for r in ROOMS if r["name"] == "CAMERA")
+            deum = leggi_deumidificatore(autostate, umid_stanza=(readings.get(sens_eva) or {}).get("hum"))
         except Exception as e:
             print(f"⚠️ deumidificatore: errore imprevisto: {type(e).__name__}: {e}")
             deum = None
