@@ -74,7 +74,7 @@ def parse_termostato_eva(valore, predefinito=(19.5, 20.5)):
         return predefinito
 
 
-def parse_setpoint(valore, predefinito=22.0, limiti=(16.0, 30.0)):
+def parse_setpoint(valore, predefinito=22.0, limiti=(16.0, 30.0), nome="TERMOSTATO_SP"):
     """Setpoint del clima quando il termostato accende (es. «24», «24,5»), arrotondato al mezzo grado. Serve alle
     prove notturne con la ventola silenziosa (5/12): si cambia dalla variabile TERMOSTATO_SP senza toccare il codice.
     Un valore malformato o fuori dai limiti non fa mai fallire l'import: avviso e valore predefinito."""
@@ -84,7 +84,7 @@ def parse_setpoint(valore, predefinito=22.0, limiti=(16.0, 30.0)):
             raise ValueError(f"fuori da {limiti[0]:g}–{limiti[1]:g}")
         return sp
     except ValueError as e:
-        print(f"⚠️ TERMOSTATO_SP={valore!r} non valido ({e}): uso {predefinito:g}")
+        print(f"⚠️ {nome}={valore!r} non valido ({e}): uso {predefinito:g}")
         return predefinito
 
 
@@ -105,6 +105,24 @@ def parse_alette(valore, predefinito=5, limiti=(1, 6)):
 EVA_MIN, EVA_MAX = parse_termostato_eva(os.environ.get("TERMOSTATO_EVA") or "19.5-20.5")
 TERMOSTATO_SP = parse_setpoint(os.environ.get("TERMOSTATO_SP") or "22")
 ALETTE_EVA = parse_alette(os.environ.get("ALETTE_EVA") or "5")
+# Sera con la porta chiusa (15/12/2026): la stanza piccola e chiusa col caldo a TERMOSTATO_SP saliva da 19,4 a 21,4
+# in un quarto d'ora, fra un giro e l'altro. Dalle 21 all'1 il termostato scalda a TERMOSTATO_SP_SERA; all'1 torna a
+# TERMOSTATO_SP, anche col caldo già acceso (il giro corregge il setpoint come sempre). Vuota = TERMOSTATO_SP sempre.
+SERA_DA, SERA_A = 21.0, 1.0
+_sp_sera = (os.environ.get("TERMOSTATO_SP_SERA") or "").strip()
+TERMOSTATO_SP_SERA = (parse_setpoint(_sp_sera, predefinito=TERMOSTATO_SP, nome="TERMOSTATO_SP_SERA")
+                      if _sp_sera else None)
+
+
+def setpoint_eva(adesso):
+    """Setpoint del termostato della cameretta a quest'ora: TERMOSTATO_SP_SERA fra le 21 e l'1 (se impostato),
+    altrimenti TERMOSTATO_SP."""
+    ora = adesso.hour + adesso.minute / 60
+    if TERMOSTATO_SP_SERA is not None and (ora >= SERA_DA or ora < SERA_A):
+        return TERMOSTATO_SP_SERA
+    return TERMOSTATO_SP
+
+
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
@@ -170,7 +188,7 @@ def riga_registro(adesso, *, stagione, target, emergenza, esterno, esterno_media
     r = {"ora_utc": adesso.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ora_it": adesso.strftime("%Y-%m-%d %H:%M"),
          "stagione": stagione, "target": _num(target), "emergenza": emergenza, "esterno": _num(esterno),
          "esterno_media_oggi": _num(esterno_media), "fonte_sensori": fonte,
-         "termostato_min": _num(EVA_MIN), "termostato_max": _num(EVA_MAX), "termostato_sp": _num(TERMOSTATO_SP)}
+         "termostato_min": _num(EVA_MIN), "termostato_max": _num(EVA_MAX), "termostato_sp": _num(setpoint_eva(adesso))}
     for sid, k in REGISTRO_STANZE:
         v = readings.get(sid) or {}
         r[f"{k}_t"], r[f"{k}_h"] = _num(v.get("temp")), _num(v.get("hum"))
@@ -877,7 +895,8 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
             # REGIA D'INVERNO DELLA CAMERETTA: niente avvisi Telegram per le accensioni (sarebbero 2-4 a notte),
             # solo log e registro; gli unici avvisi sono i due del sensore (manca / è tornato). Il manuale e
             # l'emergenza sono già stati gestiti sopra.
-            sp_raw = int(TERMOSTATO_SP * 10)
+            sp_eva = setpoint_eva(adesso)   # 26 di notte, quello della sera dalle 21 all'1 (porta chiusa, 15/12)
+            sp_raw = int(round(sp_eva * 10))
             prova = "[PROVA] " if DRY_RUN else ""
 
             def fg(chiave, valore):
@@ -902,7 +921,7 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 return True
 
             def accendi_caldo():
-                """Caldo a TERMOSTATO_SP con ventola minima e alette verso il basso (ALETTE_EVA, dall'8/12/2026: in alto
+                """Caldo a sp_eva (setpoint_eva) con ventola minima e alette verso il basso (ALETTE_EVA, dall'8/12/2026: in alto
                 l'aria calda restava al soffitto e il getto scendeva sul letto davanti). False se modo o setpoint
                 sono stati rifiutati. Le alette si mettono solo all'accensione: un ritocco col telecomando resta."""
                 if rifiutato(fg("operation_mode", HEAT), "accensione del caldo"):
@@ -923,8 +942,8 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 if not autostate.get("_eva_senza_sensore"):
                     autostate["_eva_senza_sensore"] = True
                     notify(f"{prova}🧸 Cameretta: il sensore della stanza non risponde. Il clima tiene il caldo a "
-                           f"{TERMOSTATO_SP:g}° col suo termostato finché il sensore non torna.")
-                print(f"   termostato: senza sensore della stanza → caldo fisso a {TERMOSTATO_SP:g}°")
+                           f"{sp_eva:g}° col suo termostato finché il sensore non torna.")
+                print(f"   termostato: senza sensore della stanza → caldo fisso a {sp_eva:g}°")
                 if cur_mode != HEAT:
                     if not accendi_caldo():
                         return False
@@ -937,7 +956,7 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 notify(f"{prova}✅ Cameretta: sensore di nuovo attivo, riprende il termostato "
                        f"{f'{EVA_MIN:g}'.replace('.', ',')}–{f'{EVA_MAX:g}'.replace('.', ',')}°.")
             if temp < EVA_MIN and cur_mode != HEAT:
-                print(f"   termostato: stanza {temp:.1f}° < {EVA_MIN:g} → caldo {TERMOSTATO_SP:g}°")
+                print(f"   termostato: stanza {temp:.1f}° < {EVA_MIN:g} → caldo {sp_eva:g}°")
                 if not accendi_caldo():
                     return False
                 remember(HEAT, sp_raw)
@@ -956,7 +975,7 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 remember(OFF, cur_sp_raw)
                 return False
             if cur_mode == HEAT and cur_sp_raw != sp_raw:
-                print(f"   termostato: setpoint {cur_sp_raw / 10:.1f} → {TERMOSTATO_SP:g}")
+                print(f"   termostato: setpoint {cur_sp_raw / 10:.1f} → {sp_eva:g}")
                 if rifiutato(fg("adjust_temperature", sp_raw), "setpoint"):
                     return False
             print(f"   termostato: stanza {temp:.1f}° (fascia {EVA_MIN:g}–{EVA_MAX:g}), clima {MODE.get(cur_mode)}")
