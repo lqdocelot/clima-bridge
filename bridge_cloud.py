@@ -276,16 +276,48 @@ DEUM_SCADENZA = 60
 
 MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": sessione Midea CIFRATA (il repo è pubblico)
 
-# Deumidificatore della cameretta, regole di Alessandro (8/12 e 14/12/2026):
+# Deumidificatore della cameretta, regole di Alessandro (8/12, 14/12 e 20/12/2026):
 # - di NOTTE, dalle 21 alle 8, è sempre spento: se è acceso, anche a mano (app, bot, tasto), il ponte lo spegne a ogni
 #   giro (spegni_deumidificatore_notte). Nella stanza dei bimbi fa rumore; la notte 12→13/12 era rimasto acceso.
-# - di GIORNO, dalle 8 alle 20:30, tutti i giorni: se la cameretta supera DEUM_SOGLIA_AVVIO ed è spento, il ponte lo
-#   accende UNA volta al giorno (avvia_deumidificatore); se poi qualcuno lo spegne a mano, resta spento fino al giorno
-#   dopo. Dopo le 20:30 non parte più: alle 21 andrebbe rispento dopo pochi minuti.
-# (Dall'8 al 14/12: partenza alle 9, alle 10 nel weekend e nei festivi, fino alle 18; la sera lo spegneva chi andava a dormire.)
+# - di GIORNO, fino alle 20:30: se la cameretta supera DEUM_SOGLIA_AVVIO ed è spento, il ponte lo accende UNA volta al
+#   giorno (avvia_deumidificatore); se poi qualcuno lo spegne a mano, resta spento fino al giorno dopo. L'accensione
+#   automatica parte dalle 8 nei feriali e dalle 11:30 il sabato, la domenica e nei festivi (dal 20/12). Dalle 8 in poi,
+#   se è già acceso (anche a mano) il giorno è segnato e il ponte non lo tocca più. Dopo le 20:30 non parte più: alle 21
+#   andrebbe rispento dopo pochi minuti.
+# (Dall'8 al 14/12: partenza alle 9, alle 10 nel weekend e nei festivi, fino alle 18; la sera lo spegneva chi andava a dormire.
+#  Dal 14 al 19/12: dalle 8 tutti i giorni.)
 DEUM_NOTTE_DA, DEUM_NOTTE_A = 21, 8
+DEUM_AVVIO_FERIALE, DEUM_AVVIO_FESTIVO = 8.0, 11.5   # ora (locale) da cui parte l'accensione automatica
 DEUM_AVVIO_FINE = 20.5        # 20:30: ultima ora utile per accenderlo
 DEUM_SOGLIA_AVVIO = 60        # % di umidità della cameretta oltre la quale lo si accende
+# Festivi a data fissa: nazionali più San Giovanni (24/6), festa di Torino. Pasquetta si calcola.
+FESTIVI_FISSI = {(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (6, 24), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)}
+
+
+def _pasqua(anno):
+    """Domenica di Pasqua (calendario gregoriano, algoritmo di Meeus/Jones/Butcher)."""
+    a, b, c = anno % 19, anno // 100, anno % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mese = (h + l - 7 * m + 114) // 31
+    giorno = (h + l - 7 * m + 114) % 31 + 1
+    return datetime(anno, mese, giorno).date()
+
+
+def giorno_festivo(giorno):
+    """True nei festivi (nazionali, Pasquetta e San Giovanni). Sabato e domenica li guarda ora_avvio_deum."""
+    if (giorno.month, giorno.day) in FESTIVI_FISSI:
+        return True
+    return giorno.toordinal() == _pasqua(giorno.year).toordinal() + 1   # Pasquetta
+
+
+def ora_avvio_deum(giorno):
+    """Ora (locale) da cui il ponte può accendere il deumidificatore: 8 nei feriali, 11:30 sabato, domenica e festivi."""
+    return DEUM_AVVIO_FESTIVO if giorno.weekday() >= 5 or giorno_festivo(giorno) else DEUM_AVVIO_FERIALE
 
 
 def notte_deum(adesso):
@@ -332,6 +364,8 @@ def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
     if st.acceso:          # già acceso (a mano o da prima): per oggi va bene così
         autostate["_deum_avvio"] = oggi
         autostate.pop("_deum_avvio_ko", None)
+        return st
+    if h < ora_avvio_deum(adesso.date()):   # sabato, domenica e festivi: l'accensione automatica aspetta le 11:30
         return st
     if st.tanica:          # con la tanica piena non deumidifica: l'avviso della tanica è già partito
         return st
