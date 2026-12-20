@@ -123,6 +123,21 @@ def setpoint_eva(adesso):
     return TERMOSTATO_SP
 
 
+# Soccorso notturno della cameretta (20/12/2026, regola di Alessandro): dalle 21 alle 8, se il clima è in manuale e
+# non scalda (per esempio spento a mano) e la stanza scende sotto SOCCORSO_EVA (o sotto il minimo del termostato, se è
+# più basso), il ponte la rimette in automatico e accende il caldo piano, con le alette in alto (SOCCORSO_ALETTE);
+# poi decide il termostato come sempre (spento sopra il massimo). Una volta per notte: se dopo lo si rispegne a mano,
+# quella notte resta spento. Prima un manuale di notte lasciava la stanza senza ponte fino al mattino.
+SOCCORSO_EVA = 18.0
+SOCCORSO_DA, SOCCORSO_A = 21.0, 8.0
+SOCCORSO_ALETTE = 1
+
+
+def soglia_soccorso_eva():
+    """Temperatura sotto la quale scatta il soccorso notturno: SOCCORSO_EVA, o il minimo del termostato se è più basso."""
+    return min(SOCCORSO_EVA, EVA_MIN)
+
+
 # Spegnimento del mattino (24/11): a quest'ora ogni stanza in CALDO si spegne, anche se accesa a mano.
 # Una volta al giorno per stanza, al primo giro utile entro MORNING_OFF_SPAN ore. 'no' = disattivato.
 MORNING_OFF = parse_hhmm(os.environ.get("MORNING_OFF", "08:30"))
@@ -861,6 +876,24 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 actions.append(f"{room['name']}: torna in automatico per la notte "
                                f"({int(AUTO_SERA)}:{round(AUTO_SERA % 1 * 60):02d})")
 
+    # 1d) SOCCORSO NOTTURNO DELLA CAMERETTA (20/12/2026): di notte, in manuale senza caldo e con la stanza sotto la
+    #     soglia, torna in automatico come con ▶️ Auto e il termostato qui sotto accende il caldo con le alette in alto.
+    #     Una volta per notte (la notte si conta dalla sera); un manuale nato in questo stesso giro aspetta il giro dopo.
+    alette_accensione = ALETTE_EVA
+    if (heat and room.get("termostato") and st.get("manual") and src == "Aqara" and cur_mode != HEAT
+            and in_window(ora, SOCCORSO_DA, SOCCORSO_A) and temp < soglia_soccorso_eva()):
+        notte = (adesso - timedelta(hours=SOCCORSO_A)).date().isoformat()
+        if autostate.get("_soccorso_eva") != notte:
+            autostate["_soccorso_eva"] = notte
+            autostate.pop(dsn, None)
+            st = {}
+            alette_accensione = SOCCORSO_ALETTE
+            gradi = f"{temp:.1f}".replace(".", ",")
+            massimo = f"{EVA_MAX:g}".replace(".", ",")
+            print(f"   🆘 soccorso notturno: stanza {gradi}° in manuale senza caldo → torna in automatico, alette in alto")
+            actions.append(f"{room['name']}: {gradi}° col clima spento a mano → riaccendo il caldo piano, alette in alto, "
+                           f"fino a {massimo}° (una volta per notte: se lo rispegni, stanotte resta spento)")
+
     # 2) OVERRIDE MANUALE STICKY — resta finché non si preme ▶️ Comfort (comfort.yml azzera il flag).
     if st.get("manual"):
         print("   ✋ override manuale attivo (▶️ Auto per riprendere) → non intervengo")
@@ -957,7 +990,8 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
             def accendi_caldo():
                 """Caldo a sp_eva (setpoint_eva) con ventola minima e alette verso il basso (ALETTE_EVA, dall'8/12/2026: in alto
                 l'aria calda restava al soffitto e il getto scendeva sul letto davanti). False se modo o setpoint
-                sono stati rifiutati. Le alette si mettono solo all'accensione: un ritocco col telecomando resta."""
+                sono stati rifiutati. Le alette si mettono solo all'accensione: un ritocco col telecomando resta.
+                Nel soccorso notturno (1d) le alette vanno in alto (SOCCORSO_ALETTE) qualunque sia ALETTE_EVA."""
                 if rifiutato(fg("operation_mode", HEAT), "accensione del caldo"):
                     return False
                 fg("fan_speed", FAN_QUIET)
@@ -966,7 +1000,7 @@ def control_room(room, readings, H, autostate, actions, emerg, away, target, hea
                 if "af_vertical_swing" in p:
                     fg("af_vertical_swing", 0)
                 if "af_vertical_direction" in p:
-                    fg("af_vertical_direction", ALETTE_EVA)
+                    fg("af_vertical_direction", alette_accensione)
                 return True
 
             if src == "clima":
