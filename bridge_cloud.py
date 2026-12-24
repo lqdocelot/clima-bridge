@@ -296,7 +296,8 @@ MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": se
 #   giro (spegni_deumidificatore_notte). Nella stanza dei bimbi fa rumore; la notte 12→13/12 era rimasto acceso.
 # - di GIORNO, fino alle 20:30: se la cameretta supera DEUM_SOGLIA_AVVIO ed è spento, il ponte lo accende UNA volta al
 #   giorno (avvia_deumidificatore); se poi qualcuno lo spegne a mano, resta spento fino al giorno dopo. L'accensione
-#   automatica parte dalle 8 nei feriali e dalle 11:30 il sabato, la domenica e nei festivi (dal 20/12). Dalle 8 in poi,
+#   automatica parte dalle 8 nei feriali e dalle 11:30 il sabato, la domenica, nei festivi (dal 20/12) e nei giorni di
+#   vacanza del calendario scolastico (VACANZE_SCUOLA, dal 24/12). Dalle 8 in poi,
 #   se è già acceso (anche a mano) il giorno è segnato e il ponte non lo tocca più. Dopo le 20:30 non parte più: alle 21
 #   andrebbe rispento dopo pochi minuti.
 # (Dall'8 al 14/12: partenza alle 9, alle 10 nel weekend e nei festivi, fino alle 18; la sera lo spegneva chi andava a dormire.
@@ -307,6 +308,10 @@ DEUM_AVVIO_FINE = 20.5        # 20:30: ultima ora utile per accenderlo
 DEUM_SOGLIA_AVVIO = 60        # % di umidità della cameretta oltre la quale lo si accende
 # Festivi a data fissa: nazionali più San Giovanni (24/6), festa di Torino. Pasquetta si calcola.
 FESTIVI_FISSI = {(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (6, 24), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)}
+
+# Vacanze del calendario scolastico regionale 2026/27 (Piemonte, DGR 13-2541 dell'11/5/2026), estremi compresi.
+# Da aggiornare ogni anno: nei periodi non elencati i feriali restano dalle 8.
+VACANZE_SCUOLA = [((2026, 12, 23), (2027, 1, 6)), ((2027, 2, 6), (2027, 2, 10)), ((2027, 3, 25), (2027, 3, 30))]
 
 
 def _pasqua(anno):
@@ -330,9 +335,17 @@ def giorno_festivo(giorno):
     return giorno.toordinal() == _pasqua(giorno.year).toordinal() + 1   # Pasquetta
 
 
+def vacanza_scuola(giorno):
+    """True nei giorni di VACANZE_SCUOLA (estremi compresi)."""
+    g = (giorno.year, giorno.month, giorno.day)
+    return any(da <= g <= a for da, a in VACANZE_SCUOLA)
+
+
 def ora_avvio_deum(giorno):
-    """Ora (locale) da cui il ponte può accendere il deumidificatore: 8 nei feriali, 11:30 sabato, domenica e festivi."""
-    return DEUM_AVVIO_FESTIVO if giorno.weekday() >= 5 or giorno_festivo(giorno) else DEUM_AVVIO_FERIALE
+    """Ora (locale) da cui il ponte può accendere il deumidificatore: 8 nei feriali, 11:30 sabato, domenica, festivi e
+    vacanze scolastiche."""
+    libero = giorno.weekday() >= 5 or giorno_festivo(giorno) or vacanza_scuola(giorno)
+    return DEUM_AVVIO_FESTIVO if libero else DEUM_AVVIO_FERIALE
 
 
 def notte_deum(adesso):
@@ -380,7 +393,7 @@ def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
         autostate["_deum_avvio"] = oggi
         autostate.pop("_deum_avvio_ko", None)
         return st
-    if h < ora_avvio_deum(adesso.date()):   # sabato, domenica e festivi: l'accensione automatica aspetta le 11:30
+    if h < ora_avvio_deum(adesso.date()):   # sabato, domenica, festivi e vacanze: l'accensione automatica aspetta le 11:30
         return st
     if st.tanica:          # con la tanica piena non deumidifica: l'avviso della tanica è già partito
         return st
