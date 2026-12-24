@@ -25,6 +25,10 @@ from dataclasses import asdict, dataclass
 APP = "MSmartHome"
 TIPO = "0xa1"
 OBIETTIVO_MIN, OBIETTIVO_MAX = 35, 85
+# Modo e ventola, coi valori letti sull'apparecchio. NORMALE («Smart») si ferma quando l'aria VICINO a lui è sotto
+# l'obiettivo, mentre la stanza resta al 60-67%. FORTE lavora di continuo: il 24/12/2026 stanza dal 70 al 57,5% in 3 ore.
+NORMALE = {"modo": 3, "ventola": 40}
+FORTE = {"modo": 4, "ventola": 80}
 TIMEOUT = 10
 # La libreria definisce ERROR_CODE_BUCKET_FULL = 38 (midea.py) ma non lo usa: il suo «tank_full» vale solo
 # con tank_level >= 100. Qui il valore è copiato, per non importare la libreria (pesante) già all'avvio del ponte.
@@ -341,7 +345,7 @@ class Deumidificatore:
             return stato_da(a.get("name") or "Deumidificatore", d.state)
         return self._opera(lavoro)
 
-    def imposta(self, *, acceso=None, obiettivo=None):
+    def imposta(self, *, acceso=None, obiettivo=None, modo=None, ventola=None):
         if obiettivo is not None and not OBIETTIVO_MIN <= int(obiettivo) <= OBIETTIVO_MAX:
             raise ValueError(f"obiettivo {obiettivo}% fuori da {OBIETTIVO_MIN}–{OBIETTIVO_MAX}%")
 
@@ -352,6 +356,10 @@ class Deumidificatore:
                 d.state.running = bool(acceso)
             if obiettivo is not None:
                 d.state.target_humidity = int(obiettivo)
+            if modo is not None:
+                d.state.mode = int(modo)
+            if ventola is not None:
+                d.state.fan_speed = int(ventola)
             d.apply(self._cloud)
             return stato_da(a.get("name") or "Deumidificatore", d.state)
         return self._opera(lavoro)

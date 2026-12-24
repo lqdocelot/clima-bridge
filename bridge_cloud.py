@@ -300,6 +300,7 @@ MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": se
 #   vacanza del calendario scolastico (VACANZE_SCUOLA, dal 24/12). Dalle 8 in poi,
 #   se è già acceso (anche a mano) il giorno è segnato e il ponte non lo tocca più. Dopo le 20:30 non parte più: alle 21
 #   andrebbe rispento dopo pochi minuti.
+# - l'accensione automatica parte sempre in modo FORTE (dal 24/12); se poi qualcuno cambia modo o ventola, restano i suoi.
 # (Dall'8 al 14/12: partenza alle 9, alle 10 nel weekend e nei festivi, fino alle 18; la sera lo spegneva chi andava a dormire.
 #  Dal 14 al 19/12: dalle 8 tutti i giorni.)
 DEUM_NOTTE_DA, DEUM_NOTTE_A = 21, 8
@@ -404,7 +405,7 @@ def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
         print(f"   [PROVA] accenderei il deumidificatore: umidità {fonte} {umid:.0f}%")
         return st
     try:
-        nuovo = deumidificatore.con_scadenza(lambda: deum.imposta(acceso=True), DEUM_SCADENZA)
+        nuovo = deumidificatore.con_scadenza(lambda: deum.imposta(acceso=True, **deumidificatore.FORTE), DEUM_SCADENZA)
     except Exception as e:
         print(f"⚠️ deumidificatore non acceso: {type(e).__name__}: {e}")
         if autostate.get("_deum_avvio_ko") != oggi:
@@ -414,7 +415,7 @@ def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
         return st
     autostate["_deum_avvio"] = oggi
     autostate.pop("_deum_avvio_ko", None)
-    notify(f"💧 Deumidificatore della cameretta acceso: umidità {umid:.0f}%"
+    notify(f"💧 Deumidificatore della cameretta acceso alla massima potenza: umidità {umid:.0f}%"
            + ("" if fonte == "cameretta" else " (letta dal deumidificatore)") + ".")
     return nuovo
 

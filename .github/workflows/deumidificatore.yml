@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       azione:
-        description: "acceso / spento / obiettivo"
+        description: "acceso / spento / obiettivo / forte / normale"
         required: true
         type: choice
-        options: ["acceso", "spento", "obiettivo"]
+        options: ["acceso", "spento", "obiettivo", "forte", "normale"]
       valore:
         description: "obiettivo in % (solo con «obiettivo»)"
         required: false
