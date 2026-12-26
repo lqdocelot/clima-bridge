@@ -306,11 +306,28 @@ MIDEA_SESSIONE_FILE = deumidificatore.SESSIONE_FILE   # "midea_sessione.enc": se
 #   Conta solo il sensore della stanza: quello dell'apparecchio misura l'aria appena asciugata (35-45%).
 # (Dall'8 al 14/12: partenza alle 9, alle 10 nel weekend e nei festivi, fino alle 18; la sera lo spegneva chi andava a dormire.
 #  Dal 14 al 19/12: dalle 8 tutti i giorni.)
+# - CONTINUO, a tempo (dal 26/12): finché non arriva DEUM_CONTINUO_FINO (variabile del repo, «AAAA-MM-GGTHH:MM» in ora
+#   locale; vuota = mai) valgono le stesse soglie giorno e notte, senza orari (deumidificatore_continuo). Poi da sole
+#   tornano le regole qui sopra.
 DEUM_NOTTE_DA, DEUM_NOTTE_A = 21, 8
 DEUM_AVVIO_FERIALE, DEUM_AVVIO_FESTIVO = 8.0, 11.5   # ora (locale) da cui parte l'accensione automatica
 DEUM_AVVIO_FINE = 20.5        # 20:30: ultima ora utile per accenderlo
 DEUM_SOGLIA_AVVIO = 60        # % di umidità della cameretta oltre la quale lo si accende
 DEUM_SOGLIA_SECCO = 50        # % di umidità della cameretta sotto la quale lo si spegne
+
+
+def _data_ora(testo):
+    """«AAAA-MM-GGTHH:MM» in ora locale → datetime. Vuoto o illeggibile → None (valgono le regole normali)."""
+    try:
+        return datetime.fromisoformat(testo.strip()).replace(tzinfo=TZ_ROME) if testo.strip() else None
+    except ValueError:
+        print(f"⚠️ DEUM_CONTINUO_FINO non valida ({testo!r}): la ignoro")
+        return None
+
+
+DEUM_CONTINUO_FINO = _data_ora(os.environ.get("DEUM_CONTINUO_FINO", ""))
+
+
 # Festivi a data fissa: nazionali più San Giovanni (24/6), festa di Torino. Pasquetta si calcola.
 FESTIVI_FISSI = {(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (6, 24), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)}
 
@@ -452,6 +469,55 @@ def avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso):
     return nuovo
 
 
+def deumidificatore_continuo(deum, st, umid_stanza, autostate, adesso):
+    """Regola a tempo, al posto delle altre fino a DEUM_CONTINUO_FINO: giorno e notte si accende in modo FORTE sopra
+    DEUM_SOGLIA_AVVIO e si spegne sotto DEUM_SOGLIA_SECCO o con la tanica piena; con la tanica vuotata può ripartire.
+    Chi lo spegne a mano viene rispettato fino alle 8 del mattino dopo; chi lo riaccende sotto la soglia, anche.
+    autostate: '_deum_continuo' = era acceso alla fine del giro prima; '_deum_fermo' = giornata (dalle 8 alle 8) in cui
+    è stato spento a mano; '_deum_secco' = giornata dello spegnimento ad aria asciutta; '_deum_continuo_ko' = giornata
+    di un comando fallito, per avvisare una volta sola. Ritorna lo stato aggiornato. Non solleva mai."""
+    giornata = (adesso - timedelta(hours=DEUM_NOTTE_A)).date().isoformat()
+    if st.acceso:
+        autostate.pop("_deum_fermo", None)
+    elif autostate.get("_deum_continuo") and not st.tanica:
+        autostate["_deum_fermo"] = giornata
+    autostate["_deum_continuo"] = st.acceso
+    umid = umid_stanza if umid_stanza is not None else st.umid
+    testo = None if umid is None else f"{umid:.1f}".replace(".", ",")
+    asciutto = umid_stanza is not None and umid_stanza < DEUM_SOGLIA_SECCO and autostate.get("_deum_secco") != giornata
+    if st.acceso and (st.tanica or asciutto):
+        accendi = False
+    elif (not st.acceso and not st.tanica and umid is not None and umid > DEUM_SOGLIA_AVVIO
+          and autostate.get("_deum_fermo") != giornata):
+        accendi = True
+    else:
+        return st
+    if DRY_RUN:
+        print(f"   [PROVA] deumidificatore continuo: lo {'accenderei' if accendi else 'spegnerei'}")
+        return st
+    comando = {"acceso": True, **deumidificatore.FORTE} if accendi else {"acceso": False}
+    try:
+        nuovo = deumidificatore.con_scadenza(lambda: deum.imposta(**comando), DEUM_SCADENZA)
+    except Exception as e:
+        print(f"⚠️ deumidificatore non {'acceso' if accendi else 'spento'}: {type(e).__name__}: {e}")
+        if autostate.get("_deum_continuo_ko") != giornata:
+            notify(f"⚠️ Deumidificatore della cameretta: non sono riuscito ad {'accenderlo' if accendi else 'arrestarlo'} "
+                   f"({type(e).__name__}). Riprovo fra un quarto d'ora.")
+        autostate["_deum_continuo_ko"] = giornata
+        return st
+    autostate.pop("_deum_continuo_ko", None)
+    autostate["_deum_continuo"] = accendi
+    if accendi:
+        autostate.pop("_deum_secco", None)
+        notify(f"💧 Deumidificatore della cameretta acceso alla massima potenza: umidità {testo}%.")
+    elif st.tanica:
+        print("   tanica piena: spento")          # l'avviso della tanica è già partito in leggi_deumidificatore
+    else:
+        autostate["_deum_secco"] = giornata
+        notify(f"✅ Deumidificatore della cameretta spento: l'aria è già asciutta ({testo}%).")
+    return nuovo
+
+
 def _segreto_midea():
     """Segreto del file di sessione: segreto casuale del repo (AQARA_APP_KEY) + password Midea. Senza AQARA_APP_KEY
     è None: niente file di sessione, né lettura né scrittura, si fa il login come prima (mai una chiave debole)."""
@@ -530,6 +596,11 @@ def leggi_deumidificatore(autostate, umid_stanza=None):
     print(f"Deumidificatore: {'acceso' if st.acceso else 'spento'}, umidità {st.umid}%, obiettivo {st.obiettivo}%, "
           f"modo {st.modo}, ventola {st.ventola}{', TANICA PIENA' if st.tanica else ''}")
     adesso = now_it()
+    if DEUM_CONTINUO_FINO and adesso < DEUM_CONTINUO_FINO:
+        print(f"   regola continua fino al {DEUM_CONTINUO_FINO:%d/%m %H:%M}")
+        return deumidificatore_continuo(deum, st, umid_stanza, autostate, adesso)
+    for k in ("_deum_continuo", "_deum_fermo", "_deum_continuo_ko"):
+        autostate.pop(k, None)
     st = spegni_deumidificatore_notte(deum, st, autostate, adesso)
     st = spegni_deumidificatore_secco(deum, st, umid_stanza, autostate, adesso)
     return avvia_deumidificatore(deum, st, umid_stanza, autostate, adesso)
@@ -1298,11 +1369,11 @@ def main():
             print("registro err:", e)
 
         if emergency_reverted:
-            until = datetime.fromtimestamp(float(em.get("until", 0)), TZ_ROME).strftime("%H:%M")
+            until = datetime.fromtimestamp(float(em.get("until", 0)), TZ_ROME).strftime("%d/%m alle %H:%M")
             label = "Tutto spento" if emerg == "off" else "Modalità sicura"
             notify(("[PROVA] " if DRY_RUN else "") +
-                   f"🆘 Emergenza «{label}» attiva fino alle {until}: ho riportato i climi allo stato di emergenza.\n"
-                   f"Per comandarli a mano premi ✅ Annulla SOS nel bot.")
+                   f"🆘 Emergenza «{label}» attiva fino al {until}: ho riportato i climi allo stato di emergenza.\n"
+                   f"Finché è attiva i climi restano così; si toglie con ▶️ Auto di tutta la casa.")
         elif actions:
             notify("🌡️ " + ("[PROVA] " if DRY_RUN else "") + " | ".join(actions))
         if room_errors:

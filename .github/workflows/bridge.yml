@@ -65,6 +65,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MIDEA_EMAIL: ${{ secrets.MIDEA_EMAIL }}           # deumidificatore della cameretta (app SmartHome)
           MIDEA_PASSWORD: ${{ secrets.MIDEA_PASSWORD }}
+          DEUM_CONTINUO_FINO: ${{ vars.DEUM_CONTINUO_FINO }}   # deumidificatore anche di notte fino a… (vuoto = regole normali)
         run: python bridge_cloud.py
       - name: Salva stato (autostate.json) se cambiato
         run: |
